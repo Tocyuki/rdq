@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add structured `--agent` output, non-interactive target resolution, local `status` and `check`, and live `schema` commands.
+- Add paged reads, CSV and JSONL streaming, compact JSON and output limits.
+- Add editor completion, SQL formatting, statement execution, schema browsing, result navigation, cell preview and copying.
+
 ## [v0.0.11](https://github.com/Tocyuki/rdq/compare/v0.0.10...v0.0.11) - 2026-11-06
 
 - Edit current SQL from Ask AI popup by @Tocyuki in https://github.com/Tocyuki/rdq/pull/33
