@@ -4,6 +4,10 @@
 
 **RDS Data API Query** — A terminal UI for querying Aurora over the AWS RDS Data API, with built-in Amazon Bedrock assistance.
 
+![rdq TUI showing how to generate SQL with Ctrl+G, run it with F5, inspect a row with Enter, and toggle JSON with Ctrl+J](docs/tui.gif)
+
+*This demo uses simulated Bedrock and Aurora responses to show the five largest orders in a sample store.*
+
 > [!WARNING]
 > This project is under active development. Features and keybindings may change without notice.
 
