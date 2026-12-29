@@ -31,7 +31,7 @@ const bedrockTimeout = 90 * time.Second
 // without hitting AWS. Production callers should never set them.
 type AskCmd struct {
 	Prompt []string `arg:"" help:"Natural-language prompt. Multiple tokens are joined with spaces so quoting is optional."`
-	Output string   `short:"o" default:"table" enum:"table,json,csv" help:"Output format: table, json, or csv."`
+	Output string   `short:"o" default:"table" enum:"table,json,csv,jsonl" help:"Output format: table, json, csv, or jsonl."`
 	DryRun bool     `short:"n" help:"Print the generated SQL to stdout and exit without executing. Handy for piping into 'rdq exec --file -'."`
 	Quiet  bool     `short:"q" help:"Suppress the '-- Generated SQL:' echo on stderr. Error messages and '(N rows affected)' still go to stderr."`
 	Yes    bool     `short:"y" help:"Skip confirmation for destructive statements (DELETE/UPDATE without WHERE, TRUNCATE). Required in non-interactive shells for those statements."`
@@ -67,12 +67,26 @@ func (c *AskCmd) Run(globals *Globals) error {
 func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writer) int {
 	c.setDefaultSeams()
 
+	if err := ValidateQueryOptions(globals, c.Output, 0); err != nil {
+		if globals.Agent {
+			return AgentFailure(stdout, exitUsage, "INVALID_ARGUMENT", err.Error(), "")
+		}
+		fmt.Fprintln(stderr, "rdq ask: "+err.Error())
+		return exitUsage
+	}
+
 	prompt := strings.TrimSpace(strings.Join(c.Prompt, " "))
 	if prompt == "" {
+		if globals.Agent {
+			return AgentFailure(stdout, exitUsage, "INVALID_ARGUMENT", "Provide a natural-language prompt.", "")
+		}
 		fmt.Fprintln(stderr, "rdq ask: provide a natural-language prompt as the positional argument.")
 		return exitUsage
 	}
 	if strings.TrimSpace(globals.BedrockModel) == "" {
+		if globals.Agent {
+			return AgentFailure(stdout, exitUsage, "MODEL_REQUIRED", "No Bedrock model configured.", "Pass --bedrock-model <id>.")
+		}
 		fmt.Fprintln(stderr, "rdq ask: no Bedrock model configured.")
 		fmt.Fprintln(stderr, "rdq ask: run `rdq tui` once to pick a model (it is cached per profile), or pass --bedrock-model <id>.")
 		return exitUsage
@@ -100,6 +114,12 @@ func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writ
 	defer cancelBedrock()
 	sql, err := c.askBedrock(bedrockCtx, globals.AWSConfig, globals.BedrockModel, systemPrompt, prompt)
 	if err != nil {
+		if globals.Agent {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return AgentFailure(stdout, exitTimeout, "TIMEOUT", err.Error(), "")
+			}
+			return AgentFailure(stdout, exitError, "GENERATION_FAILED", err.Error(), "")
+		}
 		fmt.Fprintln(stderr, "rdq ask: "+err.Error())
 		if errors.Is(err, context.DeadlineExceeded) {
 			return exitTimeout
@@ -109,6 +129,9 @@ func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writ
 
 	sql = strings.TrimSpace(sql)
 	if sql == "" || isAllSQLComments(sql) {
+		if globals.Agent {
+			return AgentFailure(stdout, exitError, "GENERATION_FAILED", "The model could not generate runnable SQL.", "Refine the prompt or refresh the schema cache.")
+		}
 		fmt.Fprintln(stderr, "rdq ask: the model could not generate runnable SQL.")
 		if sql != "" {
 			fmt.Fprintln(stderr, sql)
@@ -127,21 +150,25 @@ func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writ
 	//     "rows affected on stderr" contract. --quiet skips this echo
 	//     without affecting error messages.
 	if c.DryRun {
+		if globals.Agent {
+			return agentJSON(stdout, map[string]any{"ok": true, "sql": sql})
+		}
 		fmt.Fprintln(stdout, sql)
 		return exitSuccess
 	}
-	if !c.Quiet {
+	if !c.Quiet && !globals.Agent {
 		fmt.Fprintln(stderr, "-- Generated SQL:")
 		fmt.Fprintln(stderr, sql)
 	}
 
 	return sqlPipeline{
-		name:       "rdq ask",
-		yes:        c.Yes,
-		output:     c.Output,
-		executeSQL: c.executeSQL,
-		loadState:  c.loadState,
-		isTerminal: c.isTerminal,
+		name:         "rdq ask",
+		generatedSQL: sql,
+		yes:          c.Yes,
+		output:       c.Output,
+		executeSQL:   c.executeSQL,
+		loadState:    c.loadState,
+		isTerminal:   c.isTerminal,
 	}.run(globals, sql, stdin, stdout, stderr)
 }
 

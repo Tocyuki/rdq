@@ -56,6 +56,17 @@ var commandsNeedingConnection = map[string]bool{
 }
 
 var cli struct {
+	Agent          bool              `help:"Non-interactive compact JSON results and structured errors on stdout."`
+	NonInteractive bool              `help:"Never prompt for a connection or destructive statement."`
+	Limit          int               `help:"Agent page size for a uniquely ordered SELECT."`
+	Offset         int               `help:"Starting row for --agent --limit."`
+	MaxRows        int               `help:"Maximum rows in an agent result (0 means unlimited)."`
+	MaxBytes       int               `help:"Maximum bytes in a successful agent query result (0 means unlimited)."`
+	Compact        bool              `help:"Print -o json without indentation."`
+	Status         command.StatusCmd `cmd:"" help:"Show local target and safety settings without contacting AWS."`
+	Check          command.CheckCmd  `cmd:"" help:"Check local SQL safety rules without contacting AWS."`
+	Schema         command.SchemaCmd `cmd:"" help:"Inspect live database metadata as JSON."`
+
 	Profile         string `help:"AWS profile to use. Pass without a value to launch an interactive picker." short:"p" env:"AWS_PROFILE"`
 	Cluster         string `help:"RDS cluster ARN. Pass without a value to launch an interactive picker."`
 	Secret          string `help:"Secrets Manager secret ARN. Pass without a value to launch an interactive picker."`
@@ -83,24 +94,69 @@ func main() {
 		return
 	}
 
-	ctx := kong.Parse(&cli,
+	parser := kong.Must(&cli,
 		kong.Name("rdq"),
 		kong.Description("CLI for querying Aurora via RDS Data API. See `rdq skills --help` for bundled Agent Skills."),
 		kong.UsageOnError(),
 		kong.Vars{"version": versionString()},
 	)
 
+	ctx, err := parser.Parse(os.Args[1:])
+	if err != nil {
+		if agentRequested(os.Args[1:]) {
+			failCLI(true, 2, "INVALID_ARGUMENT", err.Error(), "Check rdq --help.")
+		}
+		parser.FatalIfErrorf(err)
+	}
+	name := strings.Fields(ctx.Command())[0]
+	local := name == "status" || name == "check"
+	structured := cli.Agent || local || name == "schema"
+	batch := structured || cli.NonInteractive
+	if err := validateOptions(name, batch); err != nil {
+		failCLI(structured, 2, "INVALID_ARGUMENT", err.Error(), "Check rdq --help.")
+	}
 	profile, err := resolveProfile(cli.Profile)
 	ctx.FatalIfErrorf(err)
-
+	globals := &command.Globals{
+		Profile: profile, Debug: cli.Debug, Agent: cli.Agent, NonInteractive: batch, Compact: cli.Compact,
+		Limit: cli.Limit, Offset: cli.Offset, MaxRows: cli.MaxRows, MaxBytes: cli.MaxBytes,
+	}
+	if batch {
+		if name == "exec" || name == "ask" {
+			output, size := cli.Exec.Output, cli.Exec.PageSize
+			if name == "ask" {
+				output, size = cli.Ask.Output, 0
+			}
+			if err := command.ValidateQueryOptions(globals, output, size); err != nil {
+				failCLI(structured, 2, "INVALID_ARGUMENT", err.Error(), "Check the output flags.")
+			}
+		}
+		if err := configureBatch(globals); err != nil {
+			failCLI(structured, 1, "CONFIG_ERROR", err.Error(), "Check the local state file.")
+		}
+		if local {
+			ctx.FatalIfErrorf(ctx.Run(globals))
+			return
+		}
+		if len(globals.Missing) > 0 {
+			failCLI(structured, 2, "CONNECTION_REQUIRED", "Missing connection options: "+strings.Join(globals.Missing, ", "), "Run rdq status --json or pass explicit values.")
+		}
+	}
 	cfg, err := awsauth.LoadConfig(context.Background(), profile)
+	if err != nil && structured {
+		failCLI(true, 1, "CONFIG_ERROR", err.Error(), "Check the AWS profile and region.")
+	}
 	ctx.FatalIfErrorf(err)
+	globals.AWSConfig = cfg
 
 	// LoadConfig is lazy — it succeeds even when no credential provider
 	// can produce a value. Eagerly resolve credentials here so the user
 	// sees a friendly hint instead of the AWS SDK's raw "failed to
 	// refresh cached credentials" error on the first API call.
 	if _, credErr := cfg.Credentials.Retrieve(context.Background()); credErr != nil {
+		if structured {
+			failCLI(true, 1, "CREDENTIALS_REQUIRED", "No AWS credentials available.", "Configure AWS credentials for the selected profile.")
+		}
 		fmt.Fprintln(os.Stderr, "rdq: no AWS credentials available.")
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintln(os.Stderr, "Configure credentials in one of these ways:")
@@ -123,13 +179,7 @@ func main() {
 		}
 	}
 
-	globals := &command.Globals{
-		Profile:   profile,
-		Debug:     cli.Debug,
-		AWSConfig: cfg,
-	}
-
-	if needsConnection(ctx) {
+	if !batch && needsConnection(ctx) {
 		err = resolveConnection(context.Background(), cfg, profile, globals)
 		ctx.FatalIfErrorf(err)
 	}
