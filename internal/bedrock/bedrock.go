@@ -150,7 +150,7 @@ func (c *Client) Ask(ctx context.Context, modelID, systemPrompt string, messages
 	if err != nil {
 		return "", err
 	}
-	return stripCodeFence(out), nil
+	return StripCodeFence(out), nil
 }
 
 // Explain sends a multi-turn conversation and returns the raw text
@@ -276,10 +276,10 @@ func supportsTemperature(modelID string) bool {
 		!strings.Contains(id, "claude-opus-4.8")
 }
 
-// stripCodeFence removes a leading and trailing markdown code fence so that
+// StripCodeFence removes a leading and trailing markdown code fence so that
 // the raw SQL can be pasted directly into the editor. Handles the common
 // "```sql" and "```" variants.
-func stripCodeFence(s string) string {
+func StripCodeFence(s string) string {
 	s = strings.TrimSpace(s)
 	if !strings.HasPrefix(s, "```") {
 		return s

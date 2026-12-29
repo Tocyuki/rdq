@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/Tocyuki/rdq/internal/ai"
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
 	"github.com/Tocyuki/rdq/internal/runner"
@@ -481,7 +482,7 @@ func TestExplainWithoutModelResumesAfterPicker(t *testing.T) {
 	m.lastSQL = "SELECT * FROM missing"
 	m.lastErr = errors.New("relation \"missing\" does not exist")
 
-	if cmd := m.startExplain(); cmd == nil || !m.modelPickerOpen {
+	if m.startExplain(); !m.modelPickerOpen {
 		t.Fatalf("explain without a model should open the model picker")
 	}
 	if m.pendingAssist == nil {
@@ -2187,5 +2188,181 @@ func TestCopySelectedCell(t *testing.T) {
 	press("c")
 	if !reflect.DeepEqual(copied, []string{"  ", value}) {
 		t.Fatalf("clipboard writes = %q", copied)
+	}
+}
+
+func TestCodexSkipsBedrockPickerAndPreservesModel(t *testing.T) {
+	t.Setenv("RDQ_STATE_FILE", filepath.Join(t.TempDir(), "state.json"))
+	m := newModel(nil, target{profile: "demo"}, nil, nil, "", "Japanese", aws.Config{})
+	m.ai.Provider = ai.Codex
+	if m.startAskPrompt("count") == nil || !m.askExecuting || m.modelPickerOpen || !strings.Contains(m.formatModelStatus(), "Codex") {
+		t.Fatal("expected Codex without a Bedrock model")
+	}
+	if m.openModelPicker(false); m.modelPickerOpen {
+		t.Fatal("unexpected Bedrock picker")
+	}
+	if err := state.UpdateProfile("demo", func(ps *state.ProfileState) { ps.BedrockModel = "saved" }); err != nil {
+		t.Fatal(err)
+	}
+	m.ai.CodexModel = "custom"
+	if m.aiModel() != "custom" {
+		t.Fatal("missing Codex model")
+	}
+	if err := m.persistBedrockSettings(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps := st.Get("demo"); ps.BedrockModel != "saved" || ps.BedrockLanguage != "Japanese" {
+		t.Fatalf("unexpected settings: %+v", ps)
+	}
+}
+
+func TestSwitchAIProviderWithCtrlO(t *testing.T) {
+	m := newModel(nil, target{}, nil, &bedrock.Client{}, "saved", "Japanese", aws.Config{})
+	m.width, m.height = 110, 40
+	m.layout()
+	m.editor.SetValue("SELECT 42")
+	m.askChat = []bedrock.Message{{Role: bedrock.RoleUser, Text: "previous"}}
+	press := func(key tea.KeyType) tea.Cmd {
+		next, cmd := m.Update(tea.KeyMsg{Type: key})
+		m = next.(Model)
+		return cmd
+	}
+	loaded := func(ids ...string) {
+		msg := modelsLoadedMsg{id: m.modelLoadID}
+		for _, id := range ids {
+			msg.models = append(msg.models, bedrock.ModelInfo{ID: id, Name: id})
+		}
+		next, _ := m.Update(msg)
+		m = next.(Model)
+	}
+	press(tea.KeyCtrlO)
+	if !m.modelPickerOpen || !strings.Contains(m.View(), "Codex") {
+		t.Fatal("provider picker missing")
+	}
+	press(tea.KeyDown)
+	press(tea.KeyEnter)
+	loaded("one", "two")
+	press(tea.KeyDown)
+	press(tea.KeyEnter)
+	if m.aiModel() != "two" || m.ai.Provider != ai.Codex || m.modelPickerOpen || len(m.askChat) != 0 || m.editor.Value() != "SELECT 42" || m.bedrockModel != "saved" {
+		t.Fatal("switch to Codex failed")
+	}
+	press(tea.KeyF11)
+	loaded("one", "two")
+	if m.modelList.Index() != 1 {
+		t.Fatal("previous Codex model not preselected")
+	}
+	press(tea.KeyEsc)
+	m.askChat = []bedrock.Message{{Role: bedrock.RoleUser, Text: "codex"}}
+	press(tea.KeyCtrlO)
+	press(tea.KeyUp)
+	if press(tea.KeyEnter) == nil {
+		t.Fatal("expected Bedrock model discovery")
+	}
+	id := m.modelLoadID
+	press(tea.KeyEsc)
+	press(tea.KeyCtrlO)
+	next, _ := m.Update(modelsLoadedMsg{id: id, err: errors.New("late failure")})
+	m = next.(Model)
+	if !m.modelPickerOpen || m.ai.Provider != ai.Codex || len(m.askChat) != 1 || m.lastErr != nil {
+		t.Fatal("cancel or stale discovery changed selection")
+	}
+	press(tea.KeyDown)
+	press(tea.KeyEnter)
+	loaded("x/one", "y/two", "y/three")
+	press(tea.KeyDown)
+	press(tea.KeyEnter)
+	press(tea.KeyEnter)
+	if m.aiModel() != "y/two" || m.ai.Provider != ai.Pi || len(m.askChat) != 0 || !strings.Contains(m.formatModelStatus(), "Pi Agent") {
+		t.Fatal("switch to Pi failed")
+	}
+	press(tea.KeyF11)
+	loaded("x/one", "y/three")
+	if len(m.modelList.Items()) != 1 {
+		t.Fatal("F11 must stay within the Pi provider")
+	}
+	press(tea.KeyEnter)
+	if m.aiModel() != "y/three" || m.ai.CodexModel != "two" {
+		t.Fatal("stale Pi selection or lost Codex selection")
+	}
+	m.askChat = []bedrock.Message{{Role: bedrock.RoleUser, Text: "pi"}}
+	press(tea.KeyCtrlO)
+	press(tea.KeyUp)
+	press(tea.KeyUp)
+	press(tea.KeyEnter)
+	loaded("first", "saved")
+	press(tea.KeyEnter)
+	if m.ai.Provider != ai.Bedrock || m.aiModel() != "saved" || len(m.askChat) != 0 || m.modelPickerOpen {
+		t.Fatal("switch back to Bedrock failed")
+	}
+}
+
+func TestChooseCodexForPendingAsk(t *testing.T) {
+	m := newModel(nil, target{}, nil, &bedrock.Client{}, "", "Japanese", aws.Config{})
+	m.width, m.height = 110, 40
+	m.layout()
+	m.startAskPrompt("count")
+	m.updateModelPicker(tea.KeyMsg{Type: tea.KeyDown})
+	m.updateModelPicker(tea.KeyMsg{Type: tea.KeyEnter})
+	m.showModels(modelsLoadedMsg{models: []bedrock.ModelInfo{{ID: "selected"}}})
+	cmd := m.updateModelPicker(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil || m.ai.Provider != ai.Codex || !m.askExecuting || m.pendingAsk || len(m.askChat) != 1 || m.askChat[0].Text != "count" {
+		t.Fatal("pending ask did not resume with Codex")
+	}
+}
+
+func TestProviderAutoSelection(t *testing.T) {
+	for _, tc := range []struct{ current, want string }{{"second", "second"}, {"gone", "default"}, {"", "default"}} {
+		m := newModel(nil, target{}, nil, nil, "", "English", aws.Config{})
+		m.width, m.height = 110, 40
+		m.layout()
+		m.ai.CodexModel = tc.current
+		m.openModelPicker(false)
+		m.modelList.Select(1)
+		if m.updateModelPicker(tea.KeyMsg{Type: tea.KeyTab}) == nil {
+			t.Fatal("missing discovery command")
+		}
+		next, _ := m.Update(modelsLoadedMsg{id: m.modelLoadID, models: []bedrock.ModelInfo{{ID: "default"}, {ID: "second"}}})
+		m = next.(Model)
+		if m.modelPickerOpen || m.ai.Provider != ai.Codex || m.aiModel() != tc.want {
+			t.Fatalf("expected %s, got %s", tc.want, m.aiModel())
+		}
+	}
+}
+
+func TestSearchModelsWhileLoading(t *testing.T) {
+	for _, provider := range []providerItem{bedrockChoice, codexChoice, piChoice} {
+		t.Run(provider.Title(), func(t *testing.T) {
+			m := newModel(nil, target{}, nil, &bedrock.Client{}, "", "English", aws.Config{})
+			m.width, m.height = 110, 40
+			m.layout()
+			m.openModelPicker(false)
+			m.discoverModels(provider)
+			typeQuery := func(query string) { m.updateModelPicker(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(query)}) }
+			typeQuery("FAST")
+			next, _ := m.Update(modelsLoadedMsg{id: m.modelLoadID, models: []bedrock.ModelInfo{{ID: "demo/a", Name: "Fast Model"}, {ID: "demo/fast-2", Name: "Other"}, {ID: "demo/b", Name: "Slow"}}})
+			m = next.(Model)
+			if len(m.modelList.VisibleItems()) != 2 || !strings.Contains(m.View(), "FAST") {
+				t.Fatal("search while loading lost")
+			}
+			typeQuery("-2")
+			if len(m.modelList.VisibleItems()) != 1 {
+				t.Fatal("ID match missing")
+			}
+			typeQuery("x")
+			m.updateModelPicker(tea.KeyMsg{Type: tea.KeyEnter})
+			if !m.modelPickerOpen || len(m.modelList.VisibleItems()) != 0 {
+				t.Fatal("empty search selected a model")
+			}
+			m.updateModelPicker(tea.KeyMsg{Type: tea.KeyBackspace})
+			m.updateModelPicker(tea.KeyMsg{Type: tea.KeyEnter})
+			if m.aiModel() != "demo/fast-2" || m.ai.Provider != string(provider) {
+				t.Fatal("wrong filtered selection")
+			}
+		})
 	}
 }

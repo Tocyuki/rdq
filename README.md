@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/Tocyuki/rdq/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Tocyuki/rdq/actions/workflows/ci.yml)
 
-**RDS Data API Query** — A terminal UI for querying Aurora over the AWS RDS Data API, with built-in Amazon Bedrock assistance.
+**RDS Data API Query** — A terminal UI for querying Aurora over the AWS RDS Data API, with Amazon Bedrock, Codex or Pi Agent assistance.
 
-![rdq TUI showing how to generate SQL with Ctrl+G, run it with F5, inspect a row with Enter, and toggle JSON with Ctrl+J](docs/tui.gif)
+![rdq generating SQL from a prompt, completing customer and city columns, and refining the query with AI to show the five largest orders](docs/tui.gif)
 
-*This demo uses simulated Bedrock and Aurora responses to show the five largest orders in a sample store.*
+*Generate a query with Ctrl+G, add columns with Ctrl+Space, then ask AI to refine the edited SQL. The demo uses simulated model lists, AI responses and Aurora results.*
 
 > [!WARNING]
 > This project is under active development. Features and keybindings may change without notice.
@@ -17,11 +17,11 @@
 
 - Edit SQL in a multi-line editor and run it against Aurora over HTTPS (no VPC / bastion required)
 - See results as a table or JSON, drill into a single row, export to CSV, or yank to the clipboard
-- Generate SQL from natural language with Amazon Bedrock, with multi-turn chat history within a session
+- Generate SQL from natural language with Amazon Bedrock, Codex or Pi Agent, with multi-turn chat history within a session
 - Get automatic, in-context error explanations whenever a query fails
-- Switch between AWS profiles, clusters, secrets, Bedrock models, and response languages without leaving the TUI
+- Switch between AWS profiles, clusters, secrets, AI providers, models, and response languages without leaving the TUI
 
-The `exec` subcommand runs a single statement one-shot for scripts and CI pipelines, sharing the same safety guards as the TUI. The `ask` subcommand layers Bedrock on top of `exec`: pass a natural-language prompt and `rdq` generates SQL via Amazon Bedrock and runs it through the same pipeline.
+The `exec` subcommand runs a single statement one-shot for scripts and CI pipelines, sharing the same safety guards as the TUI. The `ask` subcommand layers AI assistance on top of `exec`: pass a natural-language prompt and `rdq` generates SQL and runs it through the same pipeline.
 
 ## Features
 
@@ -37,7 +37,38 @@ The `exec` subcommand runs a single statement one-shot for scripts and CI pipeli
 - **CSV export** (`^E`) writes the current result to a timestamped file in cwd
 - **SQL history** stored per profile, recallable via the history picker (`^H`) with incremental substring filter. **Favourites**: press `^F` inside the picker to mark / unmark an entry; favourites float to the top of the list and survive across runs
 
-### AI integration (Amazon Bedrock)
+### AI integration (Amazon Bedrock, Codex or Pi Agent)
+
+The TUI and `rdq ask` use Amazon Bedrock by default. All three options require AWS credentials and an Aurora connection. Only Bedrock requires Bedrock permissions.
+
+| Provider | Setup | Model selection |
+| --- | --- | --- |
+| Amazon Bedrock | Grant the [Bedrock permissions](#required-iam-actions) for your region. | Choose a model in the TUI or pass `--bedrock-model ID`. |
+| Codex | Install the [Codex CLI](https://developers.openai.com/codex/cli/), run `codex login` and choose ChatGPT. Check that `codex login status` reports `Logged in using ChatGPT`. | Use the CLI default or pass `--codex-model ID`. API key sessions are rejected. |
+| Pi Agent | Configure `pi` on your PATH. Run `pi --list-models` to inspect your catalog. | Use the configured default or pass `--pi-model provider/id`. |
+
+```bash
+rdq --ai-provider codex
+rdq --ai-provider pi
+rdq --ai-provider codex ask --dry-run "Count orders by month"
+rdq --ai-provider pi ask --dry-run "Count orders by month"
+```
+
+Set `RDQ_AI_PROVIDER` to choose the startup provider across launches. The active provider applies to every AWS profile in the session.
+
+Codex uses an ephemeral, read-only `codex exec` in a temporary directory with user configuration ignored. Pi runs in a temporary directory with tools, MCP, project context and session saving disabled. User-level Pi extensions remain enabled for authentication and model routing. Use only trusted extensions. Tested with Codex CLI 0.180.0 and Pi 1.12.0.
+
+#### Choosing a provider and model
+
+- **Ctrl+O** opens the provider picker. Select Amazon Bedrock, Codex or Pi Agent. Press **Enter** to refresh the catalog and type part of a model name or ID. Results narrow as you type, even if you start typing while the list loads. Search ignores case. Pi also lets you select a provider first to narrow the results.
+- **F11** refreshes models for the active provider. Use ↑/↓ to navigate, Enter to confirm or Esc to cancel. The current model is highlighted when available.
+- **Tab** on a provider automatically selects the previous model if listed, otherwise the provider default or first listed model. If a previously selected Pi provider disappears, choose another explicitly. Discovery reflects what the CLI or AWS reports. Model access and quota are checked by the service when you send a request.
+
+Provider switches clear AI chat history and preserve editor SQL, which can be included in the next request. The provider and Pi/Codex model choices apply to the current session. Bedrock model and shared response language preferences are saved per AWS profile.
+
+**Data shared with the selected provider** can include the database name, cached schema, AI context, conversation and SQL. F6 can also send result rows or database errors. With Pi, active extensions can also receive this context. Use AI only where sharing this data is permitted. A dry run still sends the generation request and may incur charges or consume plan usage.
+
+#### AI actions
 
 - **Ask AI** (`^G`) — opens an in-place natural-language popup. If the editor already has SQL, the model revises or rewrites that SQL; if it is empty, the model creates a query from scratch. The generated SQL **replaces** the editor contents. Multi-turn chat history is preserved within a session, so follow-ups like "now sort by created_at desc" inherit context. The chat resets when you switch cluster or profile (the previous schema no longer applies). Failed prompts are automatically removed from the history so retries do not duplicate turns
 - **F6 = unified review / analyze / explain** — picks the right action based on focus + screen state:
@@ -145,8 +176,11 @@ rdq
 | `--cluster` | | Aurora cluster ARN. Pass without a value for an interactive picker. |
 | `--secret` | | Secrets Manager secret ARN. Pass without a value for an interactive picker. |
 | `--database` | | Database name. Pass without a value to pick from history or enter manually. |
+| `--ai-provider` | | `bedrock` (default), `codex` or `pi` (env: `RDQ_AI_PROVIDER`). |
+| `--pi-model` | | Optional Pi provider/model ID (env: `RDQ_PI_MODEL`). |
+| `--codex-model` | | Optional Codex model ID (env: `RDQ_CODEX_MODEL`). |
 | `--bedrock-model` | | Override the cached Bedrock model ID (env: `RDQ_BEDROCK_MODEL`). |
-| `--bedrock-language` | | Override the cached response language (env: `RDQ_BEDROCK_LANGUAGE`). |
+| `--bedrock-language` | | Override the shared AI response language (env: `RDQ_BEDROCK_LANGUAGE`). |
 | `--debug` | `-d` | Verbose logging. |
 
 ### Agent and automation interface
@@ -255,11 +289,11 @@ The exit-code table above (`exec` subcommand) applies to `ask` as well:
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success (or `--dry-run` print) |
-| `1` | Bedrock / execution error, or the model could not generate runnable SQL |
-| `2` | Usage error (empty prompt, no Bedrock model configured) |
+| `1` | AI generation / execution error, or the model could not generate runnable SQL |
+| `2` | Usage error (empty prompt, missing model when using Bedrock) |
 | `3` | Read-only mode blocked a write statement |
 | `4` | Destructive statement not confirmed |
-| `5` | Timed out (Bedrock 90s, Data API 2m) |
+| `5` | Timed out (AI 90s, Data API 2m) |
 
 ### TUI keybindings
 
@@ -278,8 +312,9 @@ The exit-code table above (`exec` subcommand) applies to `ask` as well:
 | `^P` | Switch AWS profile |
 | `^T` | Switch cluster |
 | `^\` | Switch secret for the current cluster |
-| `^O` | Switch Bedrock model |
-| `^L` | Switch Bedrock response language |
+| `^O` | Switch AI provider, then search models or press Tab for automatic selection |
+| `F11` | Search models for the current provider |
+| `^L` | Switch AI response language |
 | `^H` | SQL history picker (substring filter; `^F` toggles favourite on selected entry) |
 | `^E` | Export the current result to CSV in the working directory |
 | `F8` | Toggle read-only mode (shows a `RO` marker in the status bar while on) |
@@ -346,9 +381,16 @@ Long values stay on a single line, so use `h` / `l` / `0` / `$` to scroll across
 | `yy` | Yank current view |
 | `Esc` | Close overlay |
 
-All pickers (profile / cluster / secret / model / language / history) support **type-to-filter incremental search** with substring matching. Selection happens with `Enter`; `Esc` cancels. Inside the history picker, `^F` marks/unmarks an entry as a favourite (★).
+All pickers (profile / cluster / secret / AI provider / model / language / history) support **type-to-filter incremental search** with substring matching. Selection happens with `Enter`; `Esc` cancels. Inside the history picker, `^F` marks/unmarks an entry as a favourite (★).
 
 ### AI workflow examples
+
+**Generate and refine a query as shown in the demo**
+
+1. Choose a model with `Ctrl+O`. In an empty editor, press `Ctrl+G`, type “List order IDs and totals.” and press `Enter`.
+2. At the end of `SELECT id, total`, type `, c` and press `Ctrl+Space`. Type `u` and press `Tab` to insert `customer`. Repeat with `, c` and select `city`. These suggestions come from the cached schema and local SQL keywords.
+3. Press `Ctrl+G` again and enter “Show only the 5 largest orders, highest total first.” The AI receives the edited SQL, including both added columns.
+4. Review the selected columns, `ORDER BY total DESC` and `LIMIT 5`. Press `F5` to run the query and `Enter` to inspect a row.
 
 **Edit or generate SQL from natural language**:
 
@@ -455,12 +497,12 @@ Inside the TUI, `^P` opens the profile picker again at any time. Switching to a 
 | `secretsmanager:DescribeSecret` | Secrets Manager | Resolving `MasterUserSecret` display name | Secret ARN |
 | `secretsmanager:GetSecretValue` | Secrets Manager | Required by the Data API backend on every `ExecuteStatement` | Secret ARN |
 | `rds-data:ExecuteStatement` | RDS Data API | SQL execution (TUI / `exec` / `ask`) + `information_schema` fetch | Cluster ARN |
-| `bedrock:ListInferenceProfiles` | Bedrock | First model-list load (AI features only) | `*` |
+| `bedrock:ListInferenceProfiles` | Bedrock | List regional Bedrock inference profiles | `*` |
 | `bedrock:ListFoundationModels` | Bedrock | Fallback model list (AI features only) | `*` |
 | `bedrock:InvokeModel` | Bedrock Runtime | Ask / Review / Explain / Analyze via the Converse API | Inference profile ARN + foundation model ARN(s) |
 | `sts:GetCallerIdentity` | STS | Only when `--debug` / `-d` is passed | `*` |
 
-- **Bedrock** actions are only needed for AI features (`^G`, `F6`). Skip them if you never invoke those flows.
+- **Bedrock** permissions cover model discovery and inference. Skip them when using only Codex or Pi.
 - `sts:GetCallerIdentity` is only consulted with `--debug`; omit it for hands-off deployments.
 - `secretsmanager:GetSecretValue` is not called by `rdq` directly — the RDS Data API service internally fetches credentials with it whenever `ExecuteStatement` runs, so the caller principal still needs the permission.
 
@@ -530,7 +572,7 @@ Replace `${cluster_arn}`, `${secret_arn}`, and `${bedrock_model_arn}` with your 
 
 </details>
 
-Drop the `RdqBedrock*` statements when you do not use AI features, and drop `RdqDebugOptional` when you do not run with `--debug`.
+Drop the `RdqBedrock*` statements when you do not use Bedrock, and drop `RdqDebugOptional` when you do not run with `--debug`.
 
 ## Tech stack
 
@@ -544,7 +586,7 @@ Drop the `RdqBedrock*` statements when you do not use AI features, and drop `Rdq
 | In-TUI picker filtering | Custom literal substring matcher injected into [bubbles/list](https://github.com/charmbracelet/bubbles) (deliberately chosen over fuzzy matching for predictable command-palette-style search) |
 | Syntax highlighting | [chroma](https://github.com/alecthomas/chroma) |
 | Clipboard | [atotto/clipboard](https://github.com/atotto/clipboard) |
-| LLM | [Amazon Bedrock Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html) |
+| LLM | [Amazon Bedrock Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), Codex CLI and Pi Agent CLI |
 
 ## Implementation status
 

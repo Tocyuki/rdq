@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/Tocyuki/rdq/internal/ai"
 	"github.com/Tocyuki/rdq/internal/awsauth"
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
@@ -22,9 +23,10 @@ type schemaLoadedMsg struct {
 	err      error
 }
 
-// modelsLoadedMsg carries the result of bedrock.ListModels for the
+// modelsLoadedMsg carries the result of the provider model list for the
 // first-time picker.
 type modelsLoadedMsg struct {
+	id     uint64
 	models []bedrock.ModelInfo
 	err    error
 }
@@ -122,22 +124,21 @@ func loadSchemaCmd(client *rdsdata.Client, tgt target, manual bool) tea.Cmd {
 	}
 }
 
-// loadModelsCmd lists the available Bedrock models / inference profiles in
-// the configured region.
-func loadModelsCmd(client *bedrock.Client) tea.Cmd {
+// loadModelsCmd refreshes the provider catalog on each open.
+func loadModelsCmd(client ai.Client, id uint64) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		models, err := client.ListModels(ctx)
-		return modelsLoadedMsg{models: models, err: err}
+		return modelsLoadedMsg{id: id, models: models, err: err}
 	}
 }
 
-// askCmd invokes Bedrock Converse with the system prompt + multi-turn
+// askCmd invokes the AI provider with the system prompt + multi-turn
 // chat history. The caller has already appended the new user message to
 // messages, and the userPrompt argument is just for echo-back into the
 // askResultMsg so the editor comment header has the current prompt text.
-func askCmd(client *bedrock.Client, modelID, systemPrompt string, messages []bedrock.Message, userPrompt string) tea.Cmd {
+func askCmd(client ai.Client, modelID, systemPrompt string, messages []bedrock.Message, userPrompt string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
@@ -146,11 +147,11 @@ func askCmd(client *bedrock.Client, modelID, systemPrompt string, messages []bed
 	}
 }
 
-// explainCmd asks Bedrock to analyse a SQL execution failure and returns the
+// explainCmd asks the AI provider to analyse a SQL execution failure and returns the
 // raw markdown explanation. Shares Ask's 90s timeout because the analyst
 // flow lives on the same critical path. The messages slice is single-turn
 // today but uses the same multi-turn API for symmetry with Ask.
-func explainCmd(client *bedrock.Client, modelID, systemPrompt string, messages []bedrock.Message) tea.Cmd {
+func explainCmd(client ai.Client, modelID, systemPrompt string, messages []bedrock.Message) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
@@ -170,11 +171,11 @@ func loadClustersCmd(cfg aws.Config) tea.Cmd {
 	}
 }
 
-// reviewCmd asks Bedrock to review a SQL statement. focus is the optional
+// reviewCmd asks the AI provider to review a SQL statement. focus is the optional
 // user-supplied area of concentration (e.g. "performance"). Returns the
 // raw markdown response (no fence stripping) so embedded code blocks
 // survive.
-func reviewCmd(client *bedrock.Client, modelID, systemPrompt, sql, focus string) tea.Cmd {
+func reviewCmd(client ai.Client, modelID, systemPrompt, sql, focus string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
@@ -185,11 +186,11 @@ func reviewCmd(client *bedrock.Client, modelID, systemPrompt, sql, focus string)
 	}
 }
 
-// analyzeCmd asks Bedrock to interpret a SQL result. focus is the optional
+// analyzeCmd asks the AI provider to interpret a SQL result. focus is the optional
 // user-supplied analytical question (e.g. "look for outliers"). The result
 // blob is already trimmed by the caller so the prompt stays inside model
 // limits.
-func analyzeCmd(client *bedrock.Client, modelID, systemPrompt, sql, resultBlob, focus string) tea.Cmd {
+func analyzeCmd(client ai.Client, modelID, systemPrompt, sql, resultBlob, focus string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()

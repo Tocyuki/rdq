@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tocyuki/rdq/internal/ai"
 	"github.com/Tocyuki/rdq/internal/history"
 	"github.com/Tocyuki/rdq/internal/runner"
 	"github.com/Tocyuki/rdq/internal/schema"
@@ -550,5 +551,17 @@ func TestRunAsk_PassesUserContextToBedrock(t *testing.T) {
 	}
 	if !strings.Contains(capturedSystemPrompt, "active user = last_login_at within 30 days") {
 		t.Errorf("system prompt missing user-context body:\n%s", capturedSystemPrompt)
+	}
+}
+
+func TestAskCodexWithoutCLI(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	g := defaultGlobals()
+	g.AI.Provider, g.Agent = ai.Codex, true
+	c := &AskCmd{Prompt: []string{"Count orders by month"}, DryRun: true, Output: "table", loadSchema: nilSchema(), loadAictx: fakeAictx(""), askBedrock: fakeAsk("SELECT 1", nil)}
+	var out bytes.Buffer
+	code := runAsk(c, g, strings.NewReader(""), &out, io.Discard)
+	if code != exitError || !strings.Contains(out.String(), "GENERATION_FAILED") || !strings.Contains(out.String(), "codex CLI not found") {
+		t.Fatalf("exit %d: %s", code, out.String())
 	}
 }

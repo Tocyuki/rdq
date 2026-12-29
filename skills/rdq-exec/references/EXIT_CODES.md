@@ -5,10 +5,11 @@ With `--agent`, parse the single JSON object on stdout even on failure. Check th
 | Exit | Example codes | Action |
 | --- | --- | --- |
 | 0 | Success | Inspect `ok`, then the command fields. For `check`, examine `blocked` and `requires_confirmation`. |
-| 1 | `CONFIG_ERROR`, `CREDENTIALS_REQUIRED`, `EXECUTION_FAILED`, `GENERATION_FAILED`, `NOT_FOUND` | Diagnose the selected target, credentials, permissions or SQL. |
+| 1 | `CONFIG_ERROR`, `CREDENTIALS_REQUIRED`, `EXECUTION_FAILED`, `NOT_FOUND` | Diagnose the selected target, credentials, permissions or SQL. |
+| 1 | `GENERATION_FAILED` | Check the selected AI provider, CLI installation, login and model. For Codex use ChatGPT login. Keep the requested provider when troubleshooting. |
 | 1 | `RESULT_TOO_LARGE` | For a repeatable ordered SELECT, use `--limit` or project fewer columns. A single oversized row may need to be split. |
 | 1 | `OUTPUT_LIMIT`, `ENCODING_FAILED` | The SQL already ran. Check the outcome before changing output options. |
-| 2 | `INVALID_ARGUMENT`, `CONNECTION_REQUIRED`, `MODEL_REQUIRED`, `AMBIGUOUS_TABLE` | Fix the invocation, supply missing settings or qualify the table. |
+| 2 | `INVALID_ARGUMENT`, `CONNECTION_REQUIRED`, `MODEL_REQUIRED`, `AMBIGUOUS_TABLE` | Fix the invocation, supply missing settings or qualify the table. For `MODEL_REQUIRED`, set the Bedrock model. |
 | 3 | `READ_ONLY` | Stop. Respect the profile policy. |
 | 4 | `CONFIRMATION_REQUIRED` | Stop. Show the SQL and its consequences. Only pass `--yes` with explicit authorization. |
 | 5 | `TIMEOUT` | The request timed out. The database may still have run the statement. |

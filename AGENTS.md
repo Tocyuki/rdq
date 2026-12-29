@@ -12,8 +12,8 @@ there is no browser / GUI mode.
 `tui` is the primary mode and carries the bulk of the implementation:
 a Bubble Tea app under `internal/tui/` that integrates AWS Data API,
 Secrets Manager, RDS cluster discovery, SQL history, schema caching,
-and Amazon Bedrock (Converse API) for AI-assisted query generation /
-review / analysis.
+and AI-assisted SQL generation, review, analysis and error explanation via
+Amazon Bedrock (default), Codex CLI or Pi Agent.
 
 `exec` and `ask` are one-shot CLI modes that share the same
 read-only / destructive-confirmation gates as the TUI. Their
@@ -53,7 +53,8 @@ Three layers, with most of the code living in the third:
 
 1. **CLI layer** — `cmd/rdq/main.go` declares the Kong struct with
    global flags (`--profile`/`-p`, `--cluster`, `--secret`,
-   `--database`, `--bedrock-model`, `--bedrock-language`, `--debug`),
+   `--database`, `--ai-provider`, `--codex-model`, `--pi-model`,
+   `--bedrock-model`, `--bedrock-language`, `--debug`),
    handles "pass-a-flag-without-a-value → interactive picker"
    semantics via `preScanBareFlags`, resolves the active profile and
    pre-resolves `cluster`/`secret`/`database` into a
@@ -70,14 +71,18 @@ Three layers, with most of the code living in the third:
    | Package | Role |
    | --- | --- |
    | `awsauth/` | SDK config loading, profile enumeration + pre-TUI picker (`go-fuzzyfinder`), STS identity verification |
-   | `bedrock/` | Amazon Bedrock Converse client + prompt templates (`prompt.go`) |
+   | `ai/` | Shared provider selection and client interface for TUI and ask |
+   | `agentcli/` | Short-lived stdio RPC sessions for model discovery |
+   | `bedrock/` | Amazon Bedrock Converse client and shared AI prompt templates (`prompt.go`) |
+   | `codex/` | ChatGPT login check, Codex App Server catalog and structured `codex exec` replies |
+   | `pi/` | Pi RPC catalog and completed assistant replies from print-mode JSON events |
    | `connection/` | Aurora cluster / Secrets Manager / database discovery + selection (`cluster.go`, `secret.go`, `database.go`) |
    | `fsutil/` | Atomic file write (`WriteFileAtomic`) + inter-process lock (`WithLock`, flock / LockFileEx) shared by `state/`, `history/`, `schema/` so concurrent rdq processes (TUI + CLI) never lose each other's writes |
    | `history/` | Per-profile SQL history persisted as JSONL with favourites |
    | `runner/` | RDS Data API execution (`runner.go`), result rendering (`result.go`, `render.go`), read-only classifier (`readonly.go`), destructive-statement gate (`confirm.go`). Shared by `command/exec.go`, `command/ask.go`, and `internal/tui/runner.go` so every surface applies identical policies. |
    | `schema/` | `information_schema` fetch + on-disk cache keyed by (cluster, database) |
    | `state/` | Per-profile state cache (`state.json`): cluster / secret / database / bedrock model + language / cluster→secret map / database history. Mutate via `state.UpdateProfile` (locked read-modify-write), not `Load`+`Save` |
-   | `tui/` | Bubble Tea app. `tui.go` entry, `model.go` the main state machine, `keys.go` all keybindings, `ai.go` Bedrock integration, `result.go` result viewer + row inspector, `export.go` CSV export, `highlight.go` SQL/JSON syntax highlighting via chroma. Tests: `model_test.go`, `result_test.go`, `export_test.go`, `highlight_test.go` |
+   | `tui/` | Bubble Tea app. `tui.go` entry, `model.go` the main state machine, `keys.go` all keybindings, `ai.go` AI commands, `models.go` searchable provider catalogs, `result.go` result viewer + row inspector, `export.go` CSV export, `highlight.go` SQL/JSON syntax highlighting via chroma. Tests: `model_test.go`, `result_test.go`, `export_test.go`, `highlight_test.go` |
 
 ### Skill distribution — `skills/` and the early Kong bypass
 
@@ -115,7 +120,7 @@ their semver tag, which is what skillsmith stores in
 | `rdq` (bare, defaults to TUI) | ✅ Implemented |
 | `rdq tui` | ✅ Implemented (Bubble Tea app in `internal/tui/`) |
 | `rdq exec <sql>` (one-shot CLI) | ✅ Implemented (`command/exec.go` + `internal/runner/`) |
-| `rdq ask <prompt>` (one-shot CLI) | ✅ Implemented (`command/ask.go`, layers Bedrock on top of exec) |
+| `rdq ask <prompt>` (one-shot CLI) | ✅ Implemented (`command/ask.go`, uses the selected AI provider and the shared execution pipeline) |
 | `rdq skills ...` (Agent Skill distribution) | ✅ Implemented (`cmd/rdq/skills.go` + `skills/`) |
 | Vim mode editor in TUI | 🚧 Planned |
 
@@ -125,6 +130,14 @@ target. Local `status` and `check` skip AWS setup. `schema` reads live
 metadata. Preserve the default JSON array format when changing the
 `--agent` envelope in `command/agent.go`. Update the embedded
 `skills/rdq-exec` examples together with their contract tests.
+
+Use Ctrl+O for provider selection and F11 for model search. Preserve the
+current provider until selection succeeds. Clear chat on provider changes,
+including Pi endpoint changes. Codex and Pi choices are session-local.
+Keep database context out of process arguments and CLI diagnostics.
+`RDQ_TEST_LIVE_MODELS=1 go test -count=1 ./internal/tui -run TestLiveModelDiscovery`
+exercises real Codex and Pi catalogs and TUI search without sending SQL.
+Normal tests use fixtures.
 
 Other gotchas:
 

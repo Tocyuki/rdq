@@ -11,6 +11,7 @@ func (c *TUICmd) Run(globals *Globals) error {
 		ClusterArn:      globals.ClusterArn,
 		SecretArn:       globals.SecretArn,
 		Database:        globals.Database,
+		AI:              globals.AI,
 		BedrockModel:    globals.BedrockModel,
 		BedrockLanguage: globals.BedrockLanguage,
 	})

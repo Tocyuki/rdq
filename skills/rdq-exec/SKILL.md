@@ -41,9 +41,15 @@ rdq exec --agent 'SELECT count(*) AS n FROM orders'
 rdq exec --agent --limit 50 --offset 0 --max-bytes 16000 'SELECT id, name FROM users ORDER BY id'
 rdq exec --agent --file query.sql
 rdq ask --agent --dry-run 'Count orders by month'
+# Only when the user has chosen Codex and permits sharing database context with OpenAI
+rdq --ai-provider codex ask --agent --dry-run 'Count orders by month'
+# Only when the user has chosen Pi and permits sharing context with the configured provider and extensions
+rdq --ai-provider pi ask --agent --dry-run 'Count orders by month'
 ```
 
-Pass one SQL argument or `--file PATH`. Use `--file -` for piped input. Prefer single-quoted SQL or a quoted heredoc to prevent shell expansion. Use `ask --dry-run` to obtain the `sql` field without executing SQL. It still calls Bedrock. Review generated SQL before execution.
+Pass one SQL argument or `--file PATH`. Use `--file -` for piped input. Prefer single-quoted SQL or a quoted heredoc to prevent shell expansion. Use `ask --dry-run` to obtain the `sql` field without executing SQL. It still sends the prompt, cached schema and AI context to the selected provider (Bedrock by default, Codex via a ChatGPT login, or Pi via its configured provider and extensions). Review generated SQL before execution.
+
+Honor `RDQ_AI_PROVIDER` or the requested `--ai-provider`. For explicit model selection use `--bedrock-model ID`, `--codex-model ID` or `--pi-model provider/id` with the corresponding provider. Avoid switching providers automatically on errors, since that changes who receives the database context.
 
 Example agent result:
 

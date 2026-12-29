@@ -26,9 +26,9 @@ func TestStripCodeFence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := stripCodeFence(tc.in)
+			got := StripCodeFence(tc.in)
 			if got != tc.want {
-				t.Errorf("stripCodeFence(%q) = %q, want %q", tc.in, got, tc.want)
+				t.Errorf("StripCodeFence(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
