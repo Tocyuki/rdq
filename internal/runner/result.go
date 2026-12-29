@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
@@ -328,21 +329,61 @@ func (r *Result) ToJSON() string {
 	if r == nil {
 		return "null"
 	}
-	rows := make([]map[string]any, 0, len(r.Rows))
-	for _, row := range r.Rows {
-		obj := make(map[string]any, len(r.Columns))
-		for i, col := range r.Columns {
-			if i < len(row) {
-				obj[col] = row[i]
-			}
-		}
-		rows = append(rows, obj)
-	}
-	out, err := json.MarshalIndent(rows, "", "  ")
+	out, err := json.MarshalIndent(r.rowObjects(), "", "  ")
 	if err != nil {
 		return fmt.Sprintf("json marshal error: %v", err)
 	}
 	return string(out)
+}
+
+func (r *Result) rowObject(row []any) map[string]any {
+	obj := make(map[string]any, len(r.Columns))
+	for i, col := range r.Columns {
+		if i < len(row) {
+			obj[col] = row[i]
+		}
+	}
+	return obj
+}
+
+func (r *Result) rowObjects() []map[string]any {
+	rows := make([]map[string]any, 0, len(r.Rows))
+	for _, row := range r.Rows {
+		rows = append(rows, r.rowObject(row))
+	}
+	return rows
+}
+
+func (r *Result) checkJSONColumns() error {
+	seen := make(map[string]bool, len(r.Columns))
+	for _, col := range r.Columns {
+		if seen[col] {
+			return fmt.Errorf("duplicate JSON column %q: use unique SQL aliases", col)
+		}
+		seen[col] = true
+	}
+	return nil
+}
+
+func (r *Result) WriteCompactJSON(w io.Writer) error {
+	if err := r.checkJSONColumns(); err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(r.rowObjects())
+}
+
+func (r *Result) WriteJSONL(w io.Writer) error {
+	if err := r.checkJSONColumns(); err != nil {
+		return err
+	}
+	buf := bufio.NewWriter(w)
+	enc := json.NewEncoder(buf)
+	for _, row := range r.Rows {
+		if err := enc.Encode(r.rowObject(row)); err != nil {
+			return err
+		}
+	}
+	return buf.Flush()
 }
 
 // WriteCSV serializes the result as CSV. Numbers, bools, and strings are
@@ -350,12 +391,23 @@ func (r *Result) ToJSON() string {
 // base64, and arrays use the same JSON-ish notation as the table view so
 // existing readers can interpret them visually.
 func (r *Result) WriteCSV(w io.Writer) error {
+	return r.writeDelimited(w, true, ',')
+}
+
+func (r *Result) WriteTSV(w io.Writer) error {
+	return r.writeDelimited(w, true, '\t')
+}
+
+func (r *Result) writeDelimited(w io.Writer, header bool, delimiter rune) error {
 	if r == nil {
 		return nil
 	}
 	cw := csv.NewWriter(w)
-	if err := cw.Write(r.Columns); err != nil {
-		return fmt.Errorf("write csv header: %w", err)
+	cw.Comma = delimiter
+	if header {
+		if err := cw.Write(r.Columns); err != nil {
+			return fmt.Errorf("write csv header: %w", err)
+		}
 	}
 	for _, row := range r.Rows {
 		record := make([]string, len(r.Columns))
