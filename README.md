@@ -23,12 +23,12 @@ The `exec` subcommand runs a single statement one-shot for scripts and CI pipeli
 
 ### TUI mode (default)
 
-- **Multi-line SQL editor** with execute via `F5` or `^R`
+- **Multi-line SQL editor** with line numbers, schema browsing (`F2`), completion (`Ctrl+Space`), formatting (`F3`) and execution of the current statement (`F4`) or whole buffer (`F5` / `^R`)
 - **Result viewer** with three sub-modes:
   - **Table view** — vim-style cursor: `j` / `k` for rows, `h` / `l` / `0` / `$` for columns, with horizontal scroll for wide tables and a `▸ ` marker on the active column
   - **JSON view** (`^J` toggle) — viewport with `j` / `k` / `gg` / `G` and `h` / `l` / `0` / `$` for horizontal scroll
   - **Row inspector** (`Enter`) — preserves long values on a single line; scroll vertically with `j` / `k` / `gg` / `G` and horizontally with `h` / `l` / `0` / `$`; footer shows `line N/M`
-- **Cursor position indicator** — table footer always shows `row N/M · col K/L <name>` so the user can tell where they are
+- **Result navigation** — the table renders visible cells, marks the selection with `›`, and dims NULL values. JSON formatting and syntax highlighting run on first use and are cached until the result changes.
 - **vim-style yy yank** copies the current view (table CSV / result JSON / row JSON / explanation) to the system clipboard with an auto-clearing flash confirmation (~2.5 s)
 - **CSV export** (`^E`) writes the current result to a timestamped file in cwd
 - **SQL history** stored per profile, recallable via the history picker (`^H`) with incremental substring filter. **Favourites**: press `^F` inside the picker to mark / unmark an entry; favourites float to the top of the list and survive across runs
@@ -145,6 +145,38 @@ rdq
 | `--bedrock-language` | | Override the cached response language (env: `RDQ_BEDROCK_LANGUAGE`). |
 | `--debug` | `-d` | Verbose logging. |
 
+### Agent and automation interface
+
+For Claude Code, Codex, Cursor and other tools, use `--agent` to skip interactive pickers and read one compact JSON object from stdout. Check both the exit code and `ok`. Keep stderr separate for diagnostics. Normal CLI defaults are unchanged.
+
+```bash
+rdq status --agent
+rdq check --agent 'SELECT id FROM users ORDER BY id'
+rdq schema tables --agent
+rdq schema describe public.users --agent
+rdq schema search email --agent
+rdq schema relations public.users --agent
+rdq exec --agent --limit 2 --offset 0 'SELECT id, name FROM users ORDER BY id'
+rdq ask --agent --dry-run 'Count orders by month'
+```
+
+`status` and `check` run locally without AWS credentials. `status` reports the resolved target and profile policy, omitting the secret ARN. `configured` checks that connection settings are present. It does not prove access. An unclassified profile returns `production: null`. `check` classifies SQL using the same read-only and confirmation rules as execution. Inspect `blocked` and `requires_confirmation` even when `ok` is true. It does not validate syntax or database permissions.
+
+`schema` reads live metadata using the selected credentials. Qualify ambiguous table names with the schema. Relations include visible incoming and outgoing foreign key columns. These three commands also accept `--json` and default to JSON.
+
+A paged result with more rows available looks like this.
+
+```json
+{"ok":true,"columns":["id","name"],"rows":[[1,"Alice"],[2,null]],"row_count":2,"updated":-1,"elapsed_ms":12,"has_more":true,"next_offset":2}
+```
+
+- Match cells to column names by index, including duplicate names. `updated` is -1 for a result set and otherwise reports affected rows. `ask` includes the generated `sql`. With `--dry-run`, it returns only `ok` and `sql`.
+- `--limit N` and `--offset N` use [ordered SELECT paging](#large-results) with a lookahead row. Use the returned `next_offset` with exactly the same query. For `ask`, pass the generated SQL to `exec` for subsequent pages.
+- `--max-rows N` and `--max-bytes N` cap successful agent query output. Zero disables each cap. The byte budget includes the trailing newline. Only complete rows are returned. If the metadata or first row cannot fit, the command returns an `OUTPUT_LIMIT` error after execution. Errors are outside this budget. Without `--limit`, truncated results have `has_more: true` but no continuation offset.
+- Errors use `{"ok":false,"error":{"code":"…","message":"…","hint":"…","retryable":false}}`. See [exit codes](skills/rdq-exec/references/EXIT_CODES.md). Do not automatically repeat writes after timeouts or output failures.
+- To keep ordinary output formats without prompts, pass `--non-interactive`. Both batch modes use explicit target flags or saved settings without modifying the saved connection. Supply missing options with values. Profile history and SQL guards still apply.
+- Use `-o json --compact` for a single-line array of objects or `-o jsonl` for one object per line. Both require unique column names. For large exports, use `rdq exec --non-interactive -o jsonl --page-size 100 'SELECT id FROM users ORDER BY id'`. A failed export may leave partial output.
+
 ### exec subcommand
 
 One-shot SQL execution for scripts, CI pipelines, and ad-hoc queries. Shares the same read-only gate, destructive-statement confirmation, and per-profile history with the TUI (see [Safety features](#safety-features)).
@@ -160,7 +192,8 @@ rdq exec "DELETE FROM sessions WHERE expires_at < NOW()" --yes
 | --- | --- | --- | --- |
 | `<sql>` (positional) | | | SQL statement. Mutually exclusive with `--file`. |
 | `--file` | `-f` | | Read SQL from a file. Pass `-` to read from stdin. |
-| `--output` | `-o` | `table` | Output format: `table` (psql-style), `json`, or `csv`. |
+| `--output` | `-o` | `table` | Output format: `table` (psql-style), `json`, `jsonl`, or `csv`. |
+| `--page-size` | | `0` | Stream CSV or JSONL in batches of at most this many rows. Zero disables paging. |
 | `--yes` | `-y` | `false` | Skip confirmation for `DELETE` / `UPDATE` without `WHERE`, `TRUNCATE`, and multi-statement input. Required in non-interactive shells. |
 
 For writes, `(N rows affected)` is printed to **stderr** so `stdout` stays clean for piping (`rdq exec ... > out.json`).
@@ -173,6 +206,23 @@ For writes, `(N rows affected)` is printed to **stderr** so `stdout` stays clean
 | `3` | Read-only mode blocked a write statement |
 | `4` | Destructive statement not confirmed (`--yes` missing in non-TTY, or interactive rejection) |
 | `5` | Timed out after two minutes |
+
+### Large results
+
+The [RDS Data API limits a result set to 1 MiB](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/data-api.troubleshooting.html). For larger results, use a single read-only `SELECT` with a stable, unique sort order such as `ORDER BY created_at, id`. Omit outer `LIMIT`, `OFFSET`, `FETCH` and locking clauses.
+
+- In the TUI, press `F10` to read 100 rows at a time. With results focused, press `]` for the next page or `[` for the previous page. Search, copy, analysis and CSV export use only the displayed page.
+- To export all pages, run the following command. Check the exit status before using the file. A failed export can leave a partial CSV.
+
+```bash
+rdq exec --page-size 100 -o csv 'SELECT id, email FROM users ORDER BY id' > users.csv
+```
+
+Press `P` in paged results to fetch the next page in the background. This adds Data API calls even if you never navigate to that page. Press `P` again to stop prefetching. It starts disabled and resets when you switch connections. A prefetched page reflects the data at fetch time.
+
+Each request runs the query again with `LIMIT` and `OFFSET`. If a batch exceeds the response limit, rdq halves the batch size and retries at the same offset. Subsequent pages of that query reuse the smaller batch size. If one row is too large, select fewer columns or split the value. Each CLI request has its own two-minute timeout.
+
+Use paging only for repeatable reads without side effects. rdq checks for an outer `ORDER BY` but cannot verify uniqueness. The requests do not share a snapshot. Concurrent changes or ties can cause skipped or repeated rows, and large offsets can slow queries.
 
 ### ask subcommand
 
@@ -189,12 +239,12 @@ rdq --profile writable ask -y "delete sessions expired before 2026-01-01"
 | Flag | Short | Default | Description |
 | --- | --- | --- | --- |
 | `<prompt>` (positional, variadic) | | | Natural-language request. Multiple tokens are joined with spaces so quoting is optional. |
-| `--output` | `-o` | `table` | Result output format: `table` (psql-style), `json`, or `csv`. |
+| `--output` | `-o` | `table` | Result output format: `table` (psql-style), `json`, `jsonl`, or `csv`. |
 | `--dry-run` | `-n` | `false` | Print the generated SQL to stdout (bare, no header) and exit without executing. Handy for piping into `rdq exec --file -`. |
 | `--quiet` | `-q` | `false` | Suppress the `-- Generated SQL:` echo on stderr. Error messages and `(N rows affected)` still go to stderr. Ignored with `--dry-run`. |
 | `--yes` | `-y` | `false` | Skip confirmation for destructive statements (same rules as `exec`). |
 
-The generated SQL is always echoed to **stderr** as `-- Generated SQL:\n<sql>` so `stdout` stays a clean data stream for piping. A first run against a new database is more accurate if you have already seeded the schema cache: launch `rdq tui` once and let the background fetch populate `~/.rdq/schema/<hash>.json`. Without a cached snapshot the model may reply "Cannot generate SQL" — in that case `rdq ask` surfaces the model's reason and exits 1 instead of running an empty statement.
+In ordinary execution mode, unless you use `--quiet`, the generated SQL is echoed to **stderr** as `-- Generated SQL:\n<sql>` so `stdout` stays a clean data stream for piping. A first run against a new database is more accurate if you have already seeded the schema cache: launch `rdq tui` once and let the background fetch populate `~/.rdq/schema/<hash>.json`. Without a cached snapshot the model may reply "Cannot generate SQL" — in that case `rdq ask` surfaces the model's reason and exits 1 instead of running an empty statement.
 
 The exit-code table above (`exec` subcommand) applies to `ask` as well:
 
@@ -213,7 +263,9 @@ The exit-code table above (`exec` subcommand) applies to `ask` as well:
 
 | Key | Action |
 | --- | --- |
-| `F5` / `^R` | Execute SQL |
+| `F5` / `^R` | Execute the whole editor buffer |
+| `F12` | Reload the schema from the database and update the disk cache |
+| `F10` | Run an ordered SELECT in [pages](#large-results). Use `[` and `]` in results to navigate. |
 | `Tab` | Move focus between editor and results pane |
 | `^J` | Toggle table / JSON view |
 | `Enter` | Open row inspector (in table view) / close inspector |
@@ -227,9 +279,24 @@ The exit-code table above (`exec` subcommand) applies to `ask` as well:
 | `^H` | SQL history picker (substring filter; `^F` toggles favourite on selected entry) |
 | `^E` | Export the current result to CSV in the working directory |
 | `F8` | Toggle read-only mode (shows a `RO` marker in the status bar while on) |
-| `Esc` | Clear error / close current overlay |
+| `Esc` | Close the active overlay, stop waiting for a running request, or clear an error. The database may still execute the SQL after cancellation. Check the outcome before retrying writes. |
 | `?` | Toggle full help |
 | `^C` | Quit |
+
+#### SQL editor
+
+| Key | Action |
+| --- | --- |
+| `F2` | Browse cached tables and columns. Type to filter the list. |
+| `Ctrl+Space` | Complete a keyword, table or column at the cursor. Type a table name followed by a dot to narrow the choices. Some terminals send this key as `Ctrl+@`. |
+| `F3` | Break top-level clauses onto separate lines without changing case or literal text. |
+| `F4` | Run the semicolon-delimited statement at the cursor with the usual read-only and confirmation checks. |
+
+Use the arrow keys or Page Up/Down to navigate the schema or completion menu. Press `Enter` or `Tab` to insert, or `Esc` to close. On narrow terminals the menu fills the editor pane. If PostgreSQL and MySQL disagree on statement boundaries, `F4` leaves the SQL unexecuted.
+
+#### Search results
+
+In table or JSON view, press `/`, type a case-insensitive substring and press `Enter`. Use `n` and `N` to move between matches. Press `Esc` in the prompt to cancel editing, or outside it to clear highlights.
 
 #### Table view (results focus)
 
@@ -242,7 +309,14 @@ The exit-code table above (`exec` subcommand) applies to `ask` as well:
 | `0` / `Home` | Jump to first column |
 | `$` / `End` | Jump to last column |
 | `Enter` | Open row inspector |
+| `v` | Preview the full cell, with indentation for JSON. Use inspector navigation and `yy` to copy the original text. |
+| `p` | Pin the current column on the left. Press again on the pinned column to release it. |
+| `C` | Filter column names by substring. Submit an empty filter to restore all columns. |
+| `t` | Copy the current result as tab-separated values with a header row. |
+| `c` | Copy the selected cell without truncation. Strings retain whitespace and line breaks. Binary values copy as `<blob N bytes>`. |
 | `yy` | Yank entire result as CSV |
+
+The column filter affects the table and its search. The JSON view, row inspector, TSV and CSV include all columns on the current page.
 
 #### Row inspector (after `Enter`)
 
@@ -316,7 +390,7 @@ When you start `rdq` without a profile name in play (no `--profile`, no `AWS_PRO
 
 `rdq` ships an [Agent Skill](https://agentskills.io/specification) — `rdq-exec` —
 that teaches AI agents (Claude Code, GitHub Copilot, OpenAI Codex, …) how to
-drive `rdq exec` safely: argument grammar, output formats, exit codes, and
+use `status`, `check`, `schema`, `exec` and `ask` with `--agent`. It covers formats, exit codes, and
 the read-only / destructive-statement guards that the CLI enforces.
 
 ```bash
@@ -476,6 +550,7 @@ Drop the `RdqBedrock*` statements when you do not use AI features, and drop `Rdq
 | `rdq tui` | ✅ Implemented |
 | `rdq exec <sql>` (one-shot CLI) | ✅ Implemented |
 | `rdq ask <prompt>` (one-shot CLI) | ✅ Implemented |
+| `rdq status`, `rdq check`, `rdq schema` and `--agent` | ✅ Implemented |
 | `rdq skills` (Agent Skill distribution) | ✅ Implemented (rdq-exec) |
 | Vim mode editor | 🚧 Planned |
 | Visual selection / `dd` / `p` | 🚧 Planned |
@@ -500,7 +575,7 @@ installs a tiny pre-commit hook (`.githooks/pre-commit`) that runs
 CI" mistake before the commit lands without slowing down
 `git commit` with test runs.
 
-See `CLAUDE.md` for the layered architecture overview.
+See [AGENTS.md](AGENTS.md) for the layered architecture overview.
 
 ## License
 

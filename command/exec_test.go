@@ -461,3 +461,64 @@ func TestDefaultIsTerminal_NonFile(t *testing.T) {
 		t.Error("bytes.Buffer should not be reported as a terminal")
 	}
 }
+
+func TestRunExec_PagedCSV(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		secondErr error
+		wantCode  int
+		wantCSV   string
+	}{
+		{"all pages", nil, exitSuccess, "id\n1\n2\n3\n"},
+		{"timeout after first page", context.DeadlineExceeded, exitTimeout, "id\n1\n2\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupHistoryEnv(t)
+			c := &ExecCmd{SQL: "SELECT id FROM users ORDER BY id", Output: "csv", PageSize: 2, loadState: readOnlyState(nil)}
+			var stdout, stderr bytes.Buffer
+			c.executeSQL = func(ctx context.Context, cfg aws.Config, target runner.Target, sql string) (*runner.Result, time.Duration, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("missing request timeout")
+				}
+				if strings.Contains(sql, "OFFSET 0") && stdout.Len() == 0 {
+					return &runner.Result{Columns: []string{"id"}, Rows: [][]any{{1}, {2}}, Updated: -1}, 0, nil
+				}
+				if stdout.String() != "id\n1\n2\n" || !strings.Contains(sql, "OFFSET 2") {
+					t.Fatalf("unexpected request %q after writing %q", sql, stdout.String())
+				}
+				return &runner.Result{Columns: []string{"id"}, Rows: [][]any{{3}}, Updated: -1}, 0, tc.secondErr
+			}
+			code := runExec(c, defaultGlobals(), strings.NewReader(""), &stdout, &stderr)
+			if code != tc.wantCode || stdout.String() != tc.wantCSV {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if tc.secondErr != nil && !strings.Contains(stderr.String(), "incomplete") {
+				t.Errorf("missing partial output warning: %s", stderr.String())
+			}
+			store, err := history.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := store.Load("test-profile", "rdq_test")
+			if err != nil || len(entries) != 1 || entries[0].SQL != c.SQL || entries[0].Ok != (tc.secondErr == nil) {
+				t.Fatalf("unexpected history: %+v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestRunExec_PageSizeUsage(t *testing.T) {
+	setupHistoryEnv(t)
+	for _, c := range []*ExecCmd{
+		{Output: "json", PageSize: 10},
+		{Output: "csv", PageSize: -1},
+	} {
+		c.SQL = "SELECT id FROM users ORDER BY id"
+		c.loadState = readOnlyState(nil)
+		c.executeSQL = fakeExecute(nil, errors.New("unexpected execution"), 0)
+		var stderr bytes.Buffer
+		if code := runExec(c, defaultGlobals(), strings.NewReader(""), io.Discard, &stderr); code != exitUsage || !strings.Contains(stderr.String(), "--page-size") {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+	}
+}

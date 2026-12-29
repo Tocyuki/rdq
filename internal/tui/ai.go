@@ -17,6 +17,7 @@ import (
 // fetch finishes. The TUI uses Snapshot for AI prompt context; an error is
 // non-fatal and just means the prompt will be sent without schema.
 type schemaLoadedMsg struct {
+	manual   bool
 	snapshot *schema.Snapshot
 	err      error
 }
@@ -99,19 +100,25 @@ type profileSwitchedMsg struct {
 // a live information_schema fetch in the background. The result is delivered
 // via schemaLoadedMsg.
 func fetchSchemaCmd(client *rdsdata.Client, tgt target) tea.Cmd {
+	return loadSchemaCmd(client, tgt, false)
+}
+
+func loadSchemaCmd(client *rdsdata.Client, tgt target, manual bool) tea.Cmd {
 	return func() tea.Msg {
-		if cached, err := schema.LoadCache(tgt.cluster, tgt.database); err == nil && cached != nil && len(cached.Columns) > 0 {
-			return schemaLoadedMsg{snapshot: cached}
+		if !manual {
+			if cached, err := schema.LoadCache(tgt.cluster, tgt.database); err == nil && cached != nil && len(cached.Columns) > 0 {
+				return schemaLoadedMsg{snapshot: cached}
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), schema.FetchTimeout)
 		defer cancel()
 		snap, err := schema.Fetch(ctx, client, tgt.cluster, tgt.secret, tgt.database)
 		if err != nil {
-			return schemaLoadedMsg{err: err}
+			return schemaLoadedMsg{err: err, manual: manual}
 		}
 		// Best-effort cache write; failures are silently ignored.
 		_ = schema.SaveCache(snap)
-		return schemaLoadedMsg{snapshot: snap}
+		return schemaLoadedMsg{snapshot: snap, manual: manual}
 	}
 }
 

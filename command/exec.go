@@ -42,10 +42,11 @@ const (
 // left unexported: they exist only so exec_test.go can exercise every branch
 // without hitting AWS. Production callers should never set them.
 type ExecCmd struct {
-	SQL    string `arg:"" optional:"" help:"SQL statement to execute. Mutually exclusive with --file."`
-	File   string `short:"f" help:"Read SQL from file path. Use - for stdin."`
-	Output string `short:"o" default:"table" enum:"table,json,csv" help:"Output format: table, json, or csv."`
-	Yes    bool   `short:"y" help:"Skip confirmation for destructive statements (DELETE/UPDATE without WHERE, TRUNCATE). Required in non-interactive shells for those statements."`
+	SQL      string `arg:"" optional:"" help:"SQL statement to execute. Mutually exclusive with --file."`
+	File     string `short:"f" help:"Read SQL from file path. Use - for stdin."`
+	Output   string `short:"o" default:"table" enum:"table,json,csv,jsonl" help:"Output format: table, json, csv, or jsonl."`
+	PageSize int    `help:"Stream all rows of an ordered SELECT in batches of up to N rows (requires -o csv or -o jsonl). Use a unique ORDER BY. Zero disables paging."`
+	Yes      bool   `short:"y" help:"Skip confirmation for destructive statements (DELETE/UPDATE without WHERE, TRUNCATE). Required in non-interactive shells for those statements."`
 
 	executeSQL func(ctx context.Context, cfg aws.Config, target runner.Target, sql string) (*runner.Result, time.Duration, error)
 	loadState  func() (*state.State, error)
@@ -71,20 +72,33 @@ func (c *ExecCmd) Run(globals *Globals) error {
 func runExec(c *ExecCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writer) int {
 	c.setDefaultSeams()
 
-	sql, err := c.resolveSQLInput(stdin)
-	if err != nil {
-		fmt.Fprintln(stderr, "rdq exec: "+err.Error())
+	usage := func(message string) int {
+		if globals.Agent {
+			return AgentFailure(stdout, exitUsage, "INVALID_ARGUMENT", message, "")
+		}
+		fmt.Fprintln(stderr, "rdq exec: "+message)
 		return exitUsage
 	}
+	if err := ValidateQueryOptions(globals, c.Output, c.PageSize); err != nil {
+		return usage(err.Error())
+	}
+
+	if (globals.Agent || globals.NonInteractive) && c.File == stdinSentinel && c.isTerminal(stdin) {
+		return usage("pipe SQL into --file - or pass a file path")
+	}
+	sql, err := c.resolveSQLInput(stdin)
+	if err != nil {
+		return usage(err.Error())
+	}
 	if strings.TrimSpace(sql) == "" {
-		fmt.Fprintln(stderr, "rdq exec: "+runner.ErrEmptySQL.Error())
-		return exitUsage
+		return usage(runner.ErrEmptySQL.Error())
 	}
 
 	return sqlPipeline{
 		name:       "rdq exec",
 		yes:        c.Yes,
 		output:     c.Output,
+		pageSize:   c.PageSize,
 		executeSQL: c.executeSQL,
 		loadState:  c.loadState,
 		isTerminal: c.isTerminal,
@@ -200,7 +214,7 @@ func recordHistory(name string, globals *Globals, sql string, execErr error, ela
 // JSON go to stdout; write-shape results (Updated >= 0) get a
 // "(N rows affected)" note on stderr so stdout stays a clean data stream
 // for piping.
-func renderResult(stdout, stderr io.Writer, res *runner.Result, format string) error {
+func renderResult(stdout, stderr io.Writer, res *runner.Result, format string, compact bool) error {
 	if res == nil {
 		// Defensive: runner.ExecuteSQL always returns a Result on success
 		// but a future refactor might let this slip; a nil result is a
@@ -209,7 +223,17 @@ func renderResult(stdout, stderr io.Writer, res *runner.Result, format string) e
 	}
 	switch format {
 	case "json":
-		fmt.Fprintln(stdout, res.ToJSON())
+		if compact {
+			if err := res.WriteCompactJSON(stdout); err != nil {
+				return err
+			}
+		} else if _, err := fmt.Fprintln(stdout, res.ToJSON()); err != nil {
+			return err
+		}
+	case "jsonl":
+		if err := res.WriteJSONL(stdout); err != nil {
+			return err
+		}
 	case "csv":
 		if err := res.WriteCSV(stdout); err != nil {
 			return err
@@ -222,7 +246,8 @@ func renderResult(stdout, stderr io.Writer, res *runner.Result, format string) e
 		return fmt.Errorf("unsupported output format: %s", format)
 	}
 	if res.Updated >= 0 {
-		fmt.Fprintf(stderr, "(%d %s affected)\n", res.Updated, runner.RowsWord(res.Updated))
+		_, err := fmt.Fprintf(stderr, "(%d %s affected)\n", res.Updated, runner.RowsWord(res.Updated))
+		return err
 	}
 	return nil
 }

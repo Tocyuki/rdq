@@ -340,19 +340,14 @@ func TestSecretPickerCursorAndSelect(t *testing.T) {
 	}
 }
 
-// TestYankInspectorViaKeystrokes drives the model through the same key
-// sequence a user would: open the inspector with Enter, then press y twice
-// quickly. The clipboard library is no-op in CI but the flashMessage path
-// proves the yank reached copyResultContext successfully.
 func TestYankInspectorViaKeystrokes(t *testing.T) {
 	m := newModel(nil, target{}, nil, nil, "", "", aws.Config{})
 	m.width, m.height = 100, 40
 	m.layout()
 	m.result = makeResult(2, 3)
-	m.jsonText = m.result.ToJSON()
+	m.jsonRaw = m.result.ToJSON()
 	m.refreshTable()
 	m.focus = focusResults
-	m.table.Focus()
 
 	send := func(model Model, msg tea.KeyMsg) Model {
 		next, _ := model.Update(msg)
@@ -368,21 +363,13 @@ func TestYankInspectorViaKeystrokes(t *testing.T) {
 		t.Errorf("expected focus to stay on results inside inspector")
 	}
 
-	// yy must hit the inspecting branch and call rowJSON without
-	// complaint. clipboard.WriteAll may legitimately fail in headless
-	// CI (no xclip/xsel on ubuntu-latest); copyResultContext wraps those
-	// failures with errClipboardCopy, so we accept matches via errors.Is
-	// but still reject any other lastErr (e.g. a rowJSON failure) to
-	// keep the inspector branch under test.
+	var copied string
+	m.writeClipboard = func(s string) error { copied = s; return nil }
 	m = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	m = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-	if m.lastErr != nil && !errors.Is(m.lastErr, errClipboardCopy) {
-		t.Errorf("unexpected error after yy in inspector: %v", m.lastErr)
-	}
-	// Either flashMessage (clipboard OK) or lastErr (copy failed) must
-	// fire — if neither does, the yy branch wasn't reached at all.
-	if m.flashMessage == "" && m.lastErr == nil {
-		t.Errorf("expected yy to either flash or surface an error, got neither")
+	want, err := m.result.RowJSON(0)
+	if err != nil || copied != want || m.flashMessage == "" {
+		t.Fatalf("inspector yy copied %q, want %q (err=%v, flash=%q)", copied, want, err, m.flashMessage)
 	}
 }
 
@@ -798,7 +785,6 @@ func TestFlashAutoClearOnYank(t *testing.T) {
 	m.result = makeResult(2, 2)
 	m.refreshTable()
 	m.focus = focusResults
-	m.table.Focus()
 
 	// First flash: simulate a successful yank by setting flash + grabbing
 	// the token from scheduleFlashClear.
@@ -893,8 +879,7 @@ func TestJSONViewVimNavigation(t *testing.T) {
 
 // TestTableColumnCursorMovesWithHL verifies that pressing l in the
 // results table advances colCursor to the right and h moves it back, with
-// $/0 jumping to the ends. The bubbles/table cursor itself stays put
-// because it only tracks rows.
+// $/0 jumping to the ends.
 func TestTableColumnCursorMovesWithHL(t *testing.T) {
 	m := newModel(nil, target{}, nil, nil, "", "", aws.Config{})
 	m.width, m.height = 120, 40
@@ -902,7 +887,6 @@ func TestTableColumnCursorMovesWithHL(t *testing.T) {
 	m.result = makeResult(5, 3) // 5 columns, 3 rows
 	m.refreshTable()
 	m.focus = focusResults
-	m.table.Focus()
 
 	send := func(model Model, r rune) Model {
 		next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
@@ -933,10 +917,9 @@ func TestTableColumnCursorMovesWithHL(t *testing.T) {
 	if m.colCursor != 0 {
 		t.Errorf("expected colCursor=0 after '0', got %d", m.colCursor)
 	}
-	// j/k still move the row cursor (delegated to bubbles/table).
 	m = send(m, 'j')
-	if m.table.Cursor() != 1 {
-		t.Errorf("expected row cursor to advance with 'j', got %d", m.table.Cursor())
+	if m.row != 1 {
+		t.Errorf("expected row cursor to advance with 'j', got %d", m.row)
 	}
 }
 
@@ -950,7 +933,6 @@ func TestTableFooterShowsCursorPosition(t *testing.T) {
 	m.result = makeResult(3, 4)
 	m.refreshTable()
 	m.focus = focusResults
-	m.table.Focus()
 	m.colCursor = 1
 
 	footer := m.renderFooter()
@@ -1113,7 +1095,6 @@ func TestTabIsBlockedWhileInspecting(t *testing.T) {
 	m.result = makeResult(1, 2)
 	m.refreshTable()
 	m.focus = focusResults
-	m.table.Focus()
 	m.openInspector(0)
 	if !m.inspecting {
 		t.Fatal("expected inspecting after openInspector")
@@ -1132,7 +1113,7 @@ func TestTabIsBlockedWhileInspecting(t *testing.T) {
 func TestYankPayloadByContext(t *testing.T) {
 	m := newModel(nil, target{}, nil, nil, "", "", aws.Config{})
 	m.result = makeResult(2, 3)
-	m.jsonText = m.result.ToJSON()
+	m.jsonRaw = m.result.ToJSON()
 
 	// Table view (default mode after a successful execution).
 	m.mode = viewTable
@@ -1156,7 +1137,7 @@ func TestYankPayloadByContext(t *testing.T) {
 	if label != "result JSON" {
 		t.Errorf("json view label = %q", label)
 	}
-	if payload != m.jsonText {
+	if payload != m.jsonRaw {
 		t.Errorf("json view payload mismatch")
 	}
 
@@ -1225,12 +1206,13 @@ func TestYankErrorPreservesLastErr(t *testing.T) {
 	m.lastErr = sqlErr
 	m.focus = focusResults
 
-	m.copyResultContext()
-
-	if errors.Is(m.lastErr, errClipboardCopy) {
-		// Headless CI: clipboard write failed; nothing else to check.
-		return
+	m.writeClipboard = func(s string) error {
+		if s != sqlErr.Error() {
+			t.Errorf("copied %q, want %q", s, sqlErr)
+		}
+		return nil
 	}
+	m.copyResultContext()
 	if m.lastErr != sqlErr {
 		t.Errorf("SQL error should remain visible after yank, got %v", m.lastErr)
 	}
@@ -1378,12 +1360,10 @@ func TestSearchOpenAndCommit(t *testing.T) {
 	m.layout()
 	m.result = searchResult()
 	m.jsonRaw = m.result.ToJSON()
-	m.jsonText = m.jsonRaw
 	m.refreshTable()
 	m.refreshJSON()
 	m.focus = focusResults
 	m.editor.Blur()
-	m.table.Focus()
 
 	var model tea.Model = m
 	// "/" opens the prompt.
@@ -1410,8 +1390,8 @@ func TestSearchOpenAndCommit(t *testing.T) {
 	if len(m.tableHits) != 2 {
 		t.Errorf("tableHits = %d, want 2", len(m.tableHits))
 	}
-	if m.table.Cursor() != 0 {
-		t.Errorf("table cursor = %d, want first hit row 0", m.table.Cursor())
+	if m.row != 0 {
+		t.Errorf("table cursor = %d, want first hit row 0", m.row)
 	}
 	if m.colCursor != 1 {
 		t.Errorf("colCursor = %d, want 1 (city column)", m.colCursor)
@@ -1426,12 +1406,10 @@ func TestSearchNextPrev(t *testing.T) {
 	m.layout()
 	m.result = searchResult()
 	m.jsonRaw = m.result.ToJSON()
-	m.jsonText = m.jsonRaw
 	m.refreshTable()
 	m.refreshJSON()
 	m.focus = focusResults
 	m.editor.Blur()
-	m.table.Focus()
 
 	// Set up a committed search directly (no textinput round trip).
 	m.searchQuery = "tokyo"
@@ -1449,8 +1427,8 @@ func TestSearchNextPrev(t *testing.T) {
 	if m.searchCursor != 1 {
 		t.Errorf("after n, cursor = %d, want 1", m.searchCursor)
 	}
-	if m.table.Cursor() != 2 {
-		t.Errorf("after n, table cursor = %d, want 2", m.table.Cursor())
+	if m.row != 2 {
+		t.Errorf("after n, table cursor = %d, want 2", m.row)
 	}
 
 	// n again: wrap 1 → 0.
@@ -1476,11 +1454,9 @@ func TestSearchEscCancelsInput(t *testing.T) {
 	m.layout()
 	m.result = searchResult()
 	m.jsonRaw = m.result.ToJSON()
-	m.jsonText = m.jsonRaw
 	m.refreshTable()
 	m.focus = focusResults
 	m.editor.Blur()
-	m.table.Focus()
 
 	// Apply "tokyo" first so there is a committed query to preserve.
 	m.searchQuery = "tokyo"
@@ -1513,7 +1489,6 @@ func TestSearchExecuteMsgClears(t *testing.T) {
 	m.layout()
 	m.result = searchResult()
 	m.jsonRaw = m.result.ToJSON()
-	m.jsonText = m.jsonRaw
 	m.refreshTable()
 	m.searchQuery = "tokyo"
 	m.runSearch()
@@ -1541,12 +1516,10 @@ func TestSearchViewToggleResetsCursor(t *testing.T) {
 	m.layout()
 	m.result = searchResult()
 	m.jsonRaw = m.result.ToJSON()
-	m.jsonText = m.jsonRaw
 	m.refreshTable()
 	m.refreshJSON()
 	m.focus = focusResults
 	m.editor.Blur()
-	m.table.Focus()
 	m.searchQuery = "tokyo"
 	m.runSearch()
 	m.searchCursor = 1 // advance past the first hit
@@ -1576,11 +1549,9 @@ func TestSearchNoMatchesFlash(t *testing.T) {
 	m.layout()
 	m.result = searchResult()
 	m.jsonRaw = m.result.ToJSON()
-	m.jsonText = m.jsonRaw
 	m.refreshTable()
 	m.focus = focusResults
 	m.editor.Blur()
-	m.table.Focus()
 
 	var model tea.Model = m
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
@@ -1665,7 +1636,7 @@ func TestDatabasePickerEnterCommitsTypedName(t *testing.T) {
 	m.beginTargetSwitch(cluster, "arn:secret")
 
 	// Type a new database name into the picker filter.
-	applyPickerFilter(&m.databaseList, "staging_db")
+	applyPickerFilter(m.databaseList, "staging_db")
 	cmd := m.updateDatabasePicker(tea.KeyMsg{Type: tea.KeyEnter})
 	// The returned cmd is the schema fetch for the new target — we
 	// don't execute it, just confirm it was produced.
@@ -2047,7 +2018,7 @@ func TestConfirmRunPromptGatesDestructiveStatements(t *testing.T) {
 	}
 }
 
-// TestReadOnlyIndicatorInRenderStatus confirms the 5th status line
+// TestReadOnlyIndicatorInRenderStatus confirms the write status
 // flips between "🔒 read-only" and "allowed" depending on m.isReadOnly.
 func TestReadOnlyIndicatorInRenderStatus(t *testing.T) {
 	m := setupProductionTest(t)
@@ -2169,5 +2140,52 @@ func TestTruncateForPromptRuneBoundary(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, strings.Repeat("あ", 5)+"\n") {
 		t.Fatalf("truncateForPrompt = %q, want 5 runes + marker", got)
+	}
+}
+
+func TestCopySelectedCell(t *testing.T) {
+	m := newModel(nil, target{}, nil, nil, "", "", aws.Config{})
+	m.width, m.height = 80, 30
+	m.layout()
+	m.result = makeResult(2, 2)
+	value := "  " + strings.Repeat("長い値", 25) + "\nnext line\t"
+	m.result.Rows[1][1] = value
+	m.result.Rows[0][1] = "  "
+	m.result.Rows[0][0] = ""
+	m.refreshTable()
+	m.focus = focusResults
+	var copied []string
+	m.writeClipboard = func(s string) error {
+		copied = append(copied, s)
+		return nil
+	}
+	press := func(key string) {
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		m = next.(Model)
+	}
+	if !strings.Contains(m.renderFooter(), "c copy cell") {
+		t.Fatal(m.renderFooter())
+	}
+	press("c")
+	if !strings.Contains(m.renderFooter(), "nothing to copy") {
+		t.Fatal(m.renderFooter())
+	}
+	press("l")
+	press("c")
+	press("j")
+	press("c")
+	if !strings.Contains(m.renderFooter(), "cell yanked") {
+		t.Fatal(m.renderFooter())
+	}
+	m.mode = viewJSON
+	press("c")
+	m.mode = viewTable
+	m.inspecting = true
+	press("c")
+	m.inspecting = false
+	m.focus = focusEditor
+	press("c")
+	if !reflect.DeepEqual(copied, []string{"  ", value}) {
+		t.Fatalf("clipboard writes = %q", copied)
 	}
 }

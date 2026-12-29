@@ -161,7 +161,7 @@ func computeJSONHits(jsonRaw, query string) []jsonHit {
 // match style. When the cell contains the caller's "current" hit (identified
 // by the row/cell/col triplet in cur), that specific span uses the brighter
 // current style instead. Non-matching spans are returned verbatim so the
-// caller can drop the result straight into a bubbles/table row.
+// caller can drop the result straight into a table row.
 //
 // text is expected to already be the truncated cell value that will appear
 // on screen. The search is repeated on the visible string rather than reusing
