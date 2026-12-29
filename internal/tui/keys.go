@@ -6,6 +6,12 @@ import "github.com/charmbracelet/bubbles/key"
 // them automatically and tests can introspect the bindings.
 type keyMap struct {
 	Run              key.Binding
+	RunPaged         key.Binding
+	Schema           key.Binding
+	Complete         key.Binding
+	Format           key.Binding
+	Statement        key.Binding
+	Refresh          key.Binding
 	Focus            key.Binding
 	ToggleView       key.Binding
 	Inspect          key.Binding
@@ -28,9 +34,18 @@ type keyMap struct {
 
 func defaultKeyMap() keyMap {
 	return keyMap{
+		Schema:    key.NewBinding(key.WithKeys("f2"), key.WithHelp("F2", "schema")),
+		Complete:  key.NewBinding(key.WithKeys("ctrl+@"), key.WithHelp("^Space", "complete")),
+		Format:    key.NewBinding(key.WithKeys("f3"), key.WithHelp("F3", "format")),
+		Statement: key.NewBinding(key.WithKeys("f4"), key.WithHelp("F4", "run statement")),
+		Refresh:   key.NewBinding(key.WithKeys("f12"), key.WithHelp("F12", "refresh schema")),
 		Run: key.NewBinding(
 			key.WithKeys("f5", "ctrl+r"),
 			key.WithHelp("F5/^R", "run"),
+		),
+		RunPaged: key.NewBinding(
+			key.WithKeys("f10"),
+			key.WithHelp("F10", "page"),
 		),
 		Focus: key.NewBinding(
 			key.WithKeys("tab"),
@@ -115,12 +130,13 @@ func defaultKeyMap() keyMap {
 // at narrow widths. Users who want it can press `?` to expand into
 // FullHelp, where it lives next to Ask / Assist.
 func (k keyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Run, k.Ask, k.Assist, k.SwitchModel, k.SwitchLanguage, k.SwitchProfile, k.SwitchTarget, k.SwitchSecret, k.History, k.ExportCSV, k.Quit}
+	return []key.Binding{k.Help, k.Run, k.RunPaged, k.Schema, k.Complete, k.Format, k.Statement, k.Ask, k.Quit}
 }
 
 func (k keyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
-		{k.Run, k.Focus, k.ToggleView, k.Inspect},
+		{k.Run, k.RunPaged, k.Focus, k.ToggleView, k.Inspect},
+		{k.Schema, k.Complete, k.Format, k.Statement, k.Refresh},
 		{k.Ask, k.Assist, k.EditAictx, k.SwitchModel, k.SwitchLanguage},
 		{k.SwitchProfile, k.SwitchTarget, k.SwitchSecret, k.ToggleProduction, k.ToggleReadOnly},
 		{k.History, k.ExportCSV, k.Clear, k.Help, k.Quit},

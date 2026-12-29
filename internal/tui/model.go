@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,7 +23,6 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/table"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -95,34 +95,35 @@ const (
 type Model struct {
 	width, height int
 
-	editor    textarea.Model
-	table     table.Model
-	jsonView  viewport.Model
-	helpModel help.Model
-	spin      spinner.Model
-	keys      keyMap
+	editor textarea.Model
+	editorTools
+	resultGrid
+	jsonColored      string
+	schemaRefreshing bool
+	jsonView         viewport.Model
+	helpModel        help.Model
+	spin             spinner.Model
+	keys             keyMap
 
 	client *rdsdata.Client
 	target target
 
-	focus     focusArea
-	mode      viewMode
-	executing bool
+	focus           focusArea
+	mode            viewMode
+	executing       bool
+	activeSQL       *sqlRequest
+	prefetchEnabled bool
+	prefetch        *sqlRequest
+	prefetched      *executeMsg
 
 	result   *queryResult
-	jsonText string
+	page     *resultPage
+	jsonRaw  string
 	lastErr  error
 	duration time.Duration
-	// colCursor tracks the "column under focus" inside the results
-	// table. bubbles/table v1 only has a row cursor, so we maintain a
-	// parallel column index and move it via vim-style h/l. Persisted in
-	// the footer as "col N/M · name" so the user always knows where the
-	// cursor sits.
-	colCursor int
-
 	// History picker state.
 	historyStore *history.Store
-	historyList  list.Model
+	historyList  *list.Model
 	historyOpen  bool
 
 	// Row inspector state. inspecting hides the table and shows the JSON
@@ -161,9 +162,9 @@ type Model struct {
 	pendingReviewSQL   string
 	pendingAnalyzeSQL  string
 	pendingAnalyzeBlob string
-	modelList          list.Model
+	modelList          *list.Model
 	modelPickerOpen    bool
-	languageList       list.Model
+	languageList       *list.Model
 	languagePickerOpen bool
 	pendingAsk         bool
 	// pendingAssist resumes the F6 flow (explain / review / analyze) that
@@ -193,6 +194,7 @@ type Model struct {
 	explainText      string
 	lastSQL          string
 	lastYank         time.Time
+	writeClipboard   func(string) error
 	// aiBusyLabel is the text shown next to the spinner in the results
 	// pane while explainExecuting is true. Set by startExplain /
 	// startReview / startAnalyze to reflect the current operation; an
@@ -210,10 +212,10 @@ type Model struct {
 	// selected cluster is parked in pendingCluster while waiting for the
 	// secret resolution to finish.
 	awsConfig         aws.Config
-	clusterList       list.Model
+	clusterList       *list.Model
 	clusterPickerOpen bool
 	clusterLoading    bool
-	secretList        list.Model
+	secretList        *list.Model
 	secretPickerOpen  bool
 	secretLoading     bool
 	pendingCluster    connection.ClusterInfo
@@ -226,7 +228,7 @@ type Model struct {
 
 	// Profile switching overlay. Reuses the same picker UX as cluster /
 	// secret.
-	profileList       list.Model
+	profileList       *list.Model
 	profilePickerOpen bool
 	profileLoading    bool
 
@@ -243,7 +245,7 @@ type Model struct {
 	// pendingOldCluster / pendingOldSecret snapshot the pre-switch
 	// target so an Esc while the picker is open reverts the entire
 	// cluster switch.
-	databaseList       list.Model
+	databaseList       *list.Model
 	databasePickerOpen bool
 	pendingOldCluster  string
 	pendingOldSecret   string
@@ -257,7 +259,7 @@ type Model struct {
 	// state file has no stored value, and can be reopened any time via
 	// F7 to flip the setting.
 	isProduction         bool
-	productionList       list.Model
+	productionList       *list.Model
 	productionPromptOpen bool
 
 	// Read-only mode flag. When true (the default when the profile has
@@ -295,7 +297,6 @@ type Model struct {
 	tableHits    []tableHit
 	jsonHits     []jsonHit
 	searchCursor int
-	jsonRaw      string
 }
 
 // historyItem adapts history.Entry to the list.Item interface so the picker
@@ -339,13 +340,6 @@ func newModel(client *rdsdata.Client, tgt target, store *history.Store, bedrockC
 	editor.CharLimit = 0
 	editor.SetHeight(8)
 	editor.Focus()
-
-	tbl := table.New(table.WithFocused(false))
-	tbl.SetStyles(table.Styles{
-		Header:   lipgloss.NewStyle().Bold(true).Foreground(colorAccent).BorderBottom(true).BorderForeground(colorBorder),
-		Cell:     lipgloss.NewStyle(),
-		Selected: lipgloss.NewStyle().Background(colorAccent).Foreground(lipgloss.Color("0")),
-	})
 
 	vp := viewport.New(0, 0)
 	inspector := viewport.New(0, 0)
@@ -478,8 +472,8 @@ func newModel(client *rdsdata.Client, tgt target, store *history.Store, bedrockC
 	searchIn.CharLimit = 256
 
 	m := Model{
+		writeClipboard:  clipboard.WriteAll,
 		editor:          editor,
-		table:           tbl,
 		jsonView:        vp,
 		inspectorVP:     inspector,
 		explainVP:       explain,
@@ -491,19 +485,19 @@ func newModel(client *rdsdata.Client, tgt target, store *history.Store, bedrockC
 		focus:           focusEditor,
 		mode:            viewTable,
 		historyStore:    store,
-		historyList:     hl,
+		historyList:     &hl,
 		bedrockClient:   bedrockClient,
 		bedrockModel:    bedrockModel,
 		bedrockLanguage: bedrockLanguage,
 		askInput:        ask,
 		aictxInput:      aictxIn,
-		modelList:       ml,
-		languageList:    ll,
-		clusterList:     cl,
-		secretList:      sl,
-		profileList:     pl,
-		databaseList:    dl,
-		productionList:  prodList,
+		modelList:       &ml,
+		languageList:    &ll,
+		clusterList:     &cl,
+		secretList:      &sl,
+		profileList:     &pl,
+		databaseList:    &dl,
+		productionList:  &prodList,
 		awsConfig:       awsCfg,
 		searchInput:     searchIn,
 	}
@@ -550,11 +544,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.layout()
-		// refreshTable derives the visible column window from the table
-		// width that layout() just changed.
-		if m.result != nil {
-			m.refreshTable()
-		}
 
 	case spinner.TickMsg:
 		if m.executing || m.askExecuting || m.explainExecuting {
@@ -564,7 +553,37 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case executeMsg:
+		if msg.request != nil && msg.request == m.prefetch {
+			m.prefetch = nil
+			if msg.Err == nil {
+				if len(msg.Result.Rows) == 0 {
+					page := *m.page
+					page.last = true
+					m.page = &page
+				} else {
+					m.prefetched = &msg
+				}
+			}
+			return m, nil
+		}
+		if msg.request != m.activeSQL {
+			return m, nil
+		}
+		m.activeSQL = nil
 		m.executing = false
+		if m.page != nil && msg.Page != nil && !msg.Page.fresh {
+			if msg.Err != nil {
+				m.lastErr = msg.Err
+				break
+			}
+			if len(msg.Result.Rows) == 0 && msg.Page.offset > m.page.offset {
+				m.page = &resultPage{offset: m.page.offset, last: true, reader: msg.Page.reader}
+				m.flashMessage = "last page"
+				return m, m.scheduleFlashClear()
+			}
+		} else {
+			m.recordHistory(msg)
+		}
 		m.duration = msg.Duration
 		m.flashMessage = ""
 		m.lastSQL = msg.SQL
@@ -572,25 +591,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the row inspector (its row index refers to the old result).
 		m.explainOpen = false
 		m.inspecting = false
-		m.recordHistory(msg)
+		m.page = nil
+		previous := m.result
+		pin, filter := m.pinned, m.columnFilter
+		m.resetResultView()
 		if msg.Err != nil {
 			m.lastErr = msg.Err
 			m.result = nil
-			m.jsonText = ""
 		} else {
 			m.lastErr = nil
 			m.result = msg.Result
-			m.jsonRaw = msg.Result.ToJSON()
-			m.jsonText = m.jsonRaw
-			m.colCursor = 0
-			// clearSearch wipes any previous query + hit state and
-			// re-renders both panes, so we do not need to call the
-			// refresh helpers a second time below.
-			m.clearSearch()
-			m.focus = focusResults
-			m.editor.Blur()
-			m.table.Focus()
+			if msg.Page != nil {
+				m.page = &resultPage{offset: msg.Page.offset, last: len(msg.Result.Rows) < pageSize, reader: msg.Page.reader}
+				cmds = append(cmds, m.prefetchNext())
+			}
+			if msg.Page != nil && !msg.Page.fresh && previous != nil && slices.Equal(previous.Columns, m.result.Columns) {
+				m.pinned, m.columnFilter = pin, filter
+				m.columns = matchingColumns(m.result.Columns, filter)
+			}
+			m.pinResultsFocus()
 		}
+		m.clearSearch()
 
 	case clearFlashMsg:
 		// Drop the flash only if no newer message has replaced it.
@@ -599,11 +620,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case schemaLoadedMsg:
+		if !msg.manual && (m.schemaRefreshing || (m.snapshot != nil && msg.snapshot != nil && m.snapshot.FetchedAt.After(msg.snapshot.FetchedAt))) {
+			break
+		}
+		if msg.manual {
+			m.schemaRefreshing = false
+			m.flashMessage = "schema refreshed"
+			if msg.err != nil {
+				m.flashMessage = "schema refresh failed: " + runner.EscapeControl(msg.err.Error())
+			}
+			cmds = append(cmds, m.scheduleFlashClear())
+		}
 		if msg.err != nil {
 			log.Printf("schema fetch failed: %v", msg.err)
 			break
 		}
 		m.snapshot = msg.snapshot
+		m.refreshEditorTools()
 
 	case aictxLoadedMsg:
 		// Errors are already swallowed in loadAictxCmd; an empty content
@@ -757,6 +790,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Picker / overlay modes consume input first so typing into them
 		// does not trigger global shortcuts.
 		switch {
+		case m.filterInput != nil:
+			cmds = append(cmds, m.filterKey(msg))
 		case m.searchOpen:
 			cmds = append(cmds, m.updateSearchInput(msg))
 		case m.askOpen:
@@ -782,7 +817,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.historyOpen:
 			cmds = append(cmds, m.updateHistoryPicker(msg))
 		default:
-			if cmd, handled := m.handleKey(msg); handled {
+			if cmd, handled := m.editorToolsKey(msg); handled {
+				cmds = append(cmds, cmd)
+			} else if cmd, handled := m.handleKey(msg); handled {
 				if cmd != nil {
 					cmds = append(cmds, cmd)
 				}
@@ -816,18 +853,40 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 	case key.Matches(msg, m.keys.Quit):
 		return tea.Quit, true
 
-	case key.Matches(msg, m.keys.Run):
+	case key.Matches(msg, m.keys.RunPaged):
+		if m.executing || m.pendingConfirmSQL != "" {
+			return nil, true
+		}
+		return m.startRun(m.editor.Value(), &resultPage{fresh: true}), true
+
+	case key.Matches(msg, m.keys.Format) && m.focus == focusEditor:
+		return m.formatEditor(), true
+	case key.Matches(msg, m.keys.Refresh):
+		if !m.schemaRefreshing {
+			m.schemaRefreshing = true
+			return m.scoped(loadSchemaCmd(m.client, m.target, true)), true
+		}
+		return nil, true
+	case key.Matches(msg, m.keys.Run), key.Matches(msg, m.keys.Statement) && m.focus == focusEditor:
 		if m.executing || m.pendingConfirmSQL != "" {
 			return nil, true
 		}
 		sql := m.editor.Value()
+		if key.Matches(msg, m.keys.Statement) {
+			var err error
+			sql, err = m.currentStatement()
+			if err != nil {
+				m.flashMessage = err.Error()
+				return m.scheduleFlashClear(), true
+			}
+		}
 		if need, reason := runner.NeedsConfirmation(sql); need {
 			m.confirmRunReason = reason
 			m.pendingConfirmSQL = sql
 			m.flashMessage = ""
 			return nil, true
 		}
-		return m.startRun(sql), true
+		return m.startRun(sql, nil), true
 
 	case key.Matches(msg, m.keys.Focus):
 		m.toggleFocus()
@@ -842,17 +901,13 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		} else {
 			m.mode = viewTable
 		}
-		// Re-align the search cursor in the new mode: the hit lists
-		// have different lengths, so resetting to 0 and rescrolling is
-		// the least surprising behaviour. Then rerender so highlights
-		// appear in the view the user just switched to.
 		if m.searchQuery != "" {
 			m.searchCursor = 0
+			m.runSearch()
 			m.alignSearchAnchors()
-			m.refreshTable()
-			m.refreshJSON()
-			m.focusSearchCursor()
 		}
+		m.refreshActive()
+		m.focusSearchCursor()
 		return nil, true
 
 	case key.Matches(msg, m.keys.Inspect):
@@ -870,7 +925,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		if m.focus != focusResults || m.mode != viewTable || m.result == nil || len(m.result.Rows) == 0 {
 			return nil, false
 		}
-		m.openInspector(m.table.Cursor())
+		m.openInspector(m.row)
 		return nil, true
 
 	case key.Matches(msg, m.keys.History):
@@ -913,16 +968,29 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		return m.openAictxInput(), true
 
 	case key.Matches(msg, m.keys.ExportCSV):
+		if m.executing || m.lastErr != nil {
+			return nil, true
+		}
 		m.handleExportCSV()
 		return nil, true
 
 	case key.Matches(msg, m.keys.Clear):
+		if m.executing {
+			m.cancelSQL()
+			m.flashMessage = "stopped waiting · SQL may still run on the database"
+			return m.scheduleFlashClear(), true
+		}
 		if m.explainOpen {
 			m.explainOpen = false
 			return nil, true
 		}
 		if m.inspecting {
 			m.inspecting = false
+			return nil, true
+		}
+		if m.lastErr != nil && m.result != nil {
+			m.lastErr = nil
+			m.flashMessage = ""
 			return nil, true
 		}
 		if m.searchQuery != "" {
@@ -940,6 +1008,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 
 	case key.Matches(msg, m.keys.Help):
 		m.helpModel.ShowAll = !m.helpModel.ShowAll
+		m.layout()
 		return nil, true
 	}
 	return nil, false
@@ -964,6 +1033,7 @@ func (m *Model) openInspector(idx int) {
 	m.inspectorVP.SetContent(highlightJSON(out))
 	m.inspectorVP.GotoTop()
 	m.inspectorVP.SetXOffset(0)
+	m.cellPreview = false
 	m.inspectedRow = idx
 	m.inspecting = true
 	m.lastErr = nil
@@ -978,9 +1048,12 @@ func (m *Model) openInspector(idx int) {
 // showAIOverlay, both of which would otherwise leave focus stranded on
 // the editor pane while a results-side overlay sits in front.
 func (m *Model) pinResultsFocus() {
+	if m.panel != panelClosed {
+		m.editorTools = editorTools{}
+		m.layout()
+	}
 	m.focus = focusResults
 	m.editor.Blur()
-	m.table.Focus()
 }
 
 // handleExportCSV writes the current result to a timestamped file in cwd and
@@ -1050,7 +1123,7 @@ func (m *Model) updateHistoryPicker(msg tea.KeyMsg) tea.Cmd {
 			m.historyOpen = false
 			m.focus = focusEditor
 			m.editor.Focus()
-			m.table.Blur()
+
 			return nil
 		}
 		return nil
@@ -1061,7 +1134,7 @@ func (m *Model) updateHistoryPicker(msg tea.KeyMsg) tea.Cmd {
 		m.toggleHistoryFavorite()
 		return nil
 	}
-	drivePicker(&m.historyList, msg)
+	drivePicker(m.historyList, msg)
 	return nil
 }
 
@@ -1209,6 +1282,28 @@ func (m *Model) routeKey(msg tea.KeyMsg) tea.Cmd {
 	// only so they don't shadow printable characters in the editor.
 	if m.focus == focusResults && !m.inspecting && !m.explainOpen {
 		switch msg.String() {
+		case "P":
+			if m.page != nil && !m.executing {
+				return m.togglePrefetch()
+			}
+			return nil
+		case "[", "]":
+			if m.page == nil || m.executing || m.explainExecuting || m.lastErr != nil {
+				return nil
+			}
+			offset := m.page.offset
+			if msg.String() == "[" {
+				if offset == 0 {
+					return nil
+				}
+				offset -= pageSize
+			} else {
+				if m.page.last {
+					return nil
+				}
+				offset += pageSize
+			}
+			return m.startRun(m.lastSQL, &resultPage{offset: offset})
 		case "/":
 			return m.openSearch()
 		case "n":
@@ -1227,7 +1322,7 @@ func (m *Model) routeKey(msg tea.KeyMsg) tea.Cmd {
 	// vim-style yy yank works whenever focus is on the results pane,
 	// regardless of which sub-mode (table / json / inspector / explain)
 	// is showing. copyResultContext picks the right payload.
-	if m.focus == focusResults && msg.String() == "y" {
+	if m.focus == focusResults && !m.executing && !m.explainExecuting && msg.String() == "y" {
 		if !m.lastYank.IsZero() && time.Since(m.lastYank) <= yankWindow {
 			m.copyResultContext()
 			m.lastYank = time.Time{}
@@ -1255,39 +1350,7 @@ func (m *Model) routeKey(msg tea.KeyMsg) tea.Cmd {
 		m.editor, cmd = m.editor.Update(msg)
 	case focusResults:
 		if m.mode == viewTable {
-			// vim-style horizontal movement on the column cursor.
-			// bubbles/table only tracks rows, so we maintain the
-			// column index ourselves and show it in the footer.
-			switch msg.String() {
-			case "h", "left":
-				if m.colCursor > 0 {
-					m.colCursor--
-					m.refreshTable()
-				}
-				return nil
-			case "l", "right":
-				if m.result != nil && m.colCursor < len(m.result.Columns)-1 {
-					m.colCursor++
-					m.refreshTable()
-				}
-				return nil
-			case "0", "home":
-				if m.colCursor != 0 {
-					m.colCursor = 0
-					m.refreshTable()
-				}
-				return nil
-			case "$", "end":
-				if m.result != nil && len(m.result.Columns) > 0 {
-					last := len(m.result.Columns) - 1
-					if m.colCursor != last {
-						m.colCursor = last
-						m.refreshTable()
-					}
-				}
-				return nil
-			}
-			m.table, cmd = m.table.Update(msg)
+			return m.gridKey(msg)
 		} else {
 			// JSON view shares the inspector / explain vim keys
 			// for top/bottom and horizontal navigation. Consume the
@@ -1315,12 +1378,9 @@ func (m *Model) toggleFocus() {
 	}
 	switch m.focus {
 	case focusEditor:
-		m.focus = focusResults
-		m.editor.Blur()
-		m.table.Focus()
+		m.pinResultsFocus()
 	case focusResults:
 		m.focus = focusEditor
-		m.table.Blur()
 		m.editor.Focus()
 	}
 }
@@ -1331,17 +1391,9 @@ func (m *Model) layout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	// renderStatus emits five lines: profile/region, cluster/db, secret,
-	// model, and writes (the F8 read-only indicator). In production mode
-	// the PRODUCTION banner adds a sixth line above them. layout() must
-	// reserve exactly this many rows, otherwise the editor + results
-	// overflow by one line and the terminal scrolls the top of the
-	// status bar out of view (the `profile` / `region` row goes first).
-	statusH := 5
-	if m.isProduction {
-		statusH = 6
-	}
-	helpH := 1
+	statusH := lipgloss.Height(m.renderStatus())
+	m.helpModel.Width = max(1, m.width-2)
+	helpH := lipgloss.Height(m.helpModel.View(m.keys))
 	footerH := 1
 	available := m.height - statusH - helpH - footerH - 4 // borders
 	if available < 6 {
@@ -1361,11 +1413,8 @@ func (m *Model) layout() {
 		innerW = 20
 	}
 
-	m.editor.SetWidth(innerW)
+	m.editor.SetWidth(m.editorWidth(innerW))
 	m.editor.SetHeight(editorH)
-
-	m.table.SetWidth(innerW)
-	m.table.SetHeight(resultsH)
 
 	m.jsonView.Width = innerW
 	m.jsonView.Height = resultsH
@@ -1376,7 +1425,9 @@ func (m *Model) layout() {
 	m.explainVP.Width = innerW
 	m.explainVP.Height = resultsH
 
-	m.helpModel.Width = m.width
+	if m.result != nil && m.mode == viewTable {
+		m.refreshTable()
+	}
 
 	// History and model pickers take over the whole window minus status +
 	// help. The askInput is rendered inside a centered dialog, so keep it
@@ -1396,137 +1447,22 @@ func (m *Model) layout() {
 	m.askInput.SetWidth(m.askInputWidth())
 }
 
-// refreshTable rebuilds the bubbles table model from the latest queryResult
-// using column widths sized to fit content.
-//
-// Important ordering: bubbles/table v1.0.0's SetColumns synchronously calls
-// UpdateViewport, which iterates over the existing rows and indexes into the
-// new columns. If the previous rows are wider than the new columns we'd hit
-// an "index out of range" panic in renderRow. Clearing rows first sidesteps
-// that hazard entirely.
-func (m *Model) refreshTable() {
-	if m.result == nil {
-		m.table.SetRows(nil)
-		m.table.SetColumns(nil)
-		return
-	}
-	widths := m.result.Widths()
-
-	// Each rendered column reserves perColumnPad cells for bubbles/table's
-	// internal cell padding, plus an extra cursorMarkerWidth so the "▸ "
-	// prefix on the active column does not push the title past the column
-	// width and corrupt the layout. We add the marker padding to *every*
-	// column rather than only the active one so column widths stay stable
-	// when the cursor moves.
-	const perColumnPad = 2
-	const cursorMarkerWidth = 2 // "▸ "
-	const widthSlack = 6
-
-	innerW := m.table.Width()
-	if innerW <= 0 {
-		innerW = m.width
-	}
-	available := innerW - widthSlack
-	if available < 1 {
-		available = 1
-	}
-
-	start := 0
-	end := len(m.result.Columns)
-	if m.colCursor < 0 {
-		m.colCursor = 0
-	}
-	if m.colCursor >= len(m.result.Columns) {
-		m.colCursor = len(m.result.Columns) - 1
-	}
-	colWidthFor := func(i int) int { return widths[i] + perColumnPad + cursorMarkerWidth }
-	if len(m.result.Columns) > 0 {
-		// Grow a window [start, end) around colCursor that fits within
-		// `available`. Columns before the cursor are added only if
-		// there is room left after the cursor's own column is secured.
-		start = m.colCursor
-		end = m.colCursor + 1
-		used := colWidthFor(m.colCursor)
-		// Try to extend forward first (keeps cursor on the left edge
-		// when scrolling right), then backward.
-		for end < len(m.result.Columns) && used+colWidthFor(end) <= available {
-			used += colWidthFor(end)
-			end++
-		}
-		for start > 0 && used+colWidthFor(start-1) <= available {
-			start--
-			used += colWidthFor(start)
-		}
-	}
-
-	visible := m.result.Columns[start:end]
-	cols := make([]table.Column, len(visible))
-	for i, c := range visible {
-		c = runner.EscapeControl(c)
-		title := "  " + c
-		if start+i == m.colCursor {
-			// Mark the cursor column so the user can see where it is
-			// even without a real cell-level highlight (bubbles/table
-			// v1 only highlights rows). The leading marker has the
-			// same width as the empty padding on inactive columns so
-			// switching the cursor never reflows the layout.
-			title = "▸ " + c
-		}
-		cols[i] = table.Column{Title: title, Width: colWidthFor(start + i)}
-	}
-
-	curHit := m.currentTableHit()
-	rows := make([]table.Row, len(m.result.Rows))
-	for i, r := range m.result.Rows {
-		row := make(table.Row, len(visible))
-		for j := range visible {
-			absoluteCol := start + j
-			w := runner.ColumnWidthCap
-			if absoluteCol < len(widths) {
-				w = widths[absoluteCol]
-			}
-			var cell any
-			if absoluteCol < len(r) {
-				cell = r[absoluteCol]
-			}
-			shown := runner.Truncate(runner.FormatCell(cell), w)
-			if m.searchQuery != "" {
-				shown = highlightCell(shown, m.searchQuery, curHit, i, absoluteCol)
-			}
-			// Indent rows by the marker width so cell content lines
-			// up under the column title (which always carries the
-			// 2-cell marker prefix).
-			row[j] = "  " + shown
-		}
-		rows[i] = row
-	}
-	m.table.SetRows(nil)
-	m.table.SetColumns(cols)
-	m.table.SetRows(rows)
-	// SetRows(nil) leaves the underlying cursor at -1 because bubbles/table
-	// only clamps the cursor *down* (cursor > len-1), never up from a
-	// negative. Without this reset openInspector(-1) is silently a no-op
-	// the first time the user presses Enter on a fresh result.
-	if len(rows) > 0 && m.table.Cursor() < 0 {
-		m.table.SetCursor(0)
+func (m *Model) ensureJSON() {
+	if m.result != nil && m.jsonRaw == "" {
+		m.jsonRaw = m.result.ToJSON()
 	}
 }
 
-// refreshJSON updates the JSON viewport content. When no search is active the
-// whole body is rendered through Chroma so numbers / strings / booleans
-// stand out with monokai colours. When a search query is active the matched
-// lines are rebuilt from the plain-text jsonRaw with lipgloss match
-// highlights — those lines temporarily lose Chroma colouring so the
-// highlighted spans are unambiguous. Non-matching lines keep Chroma output.
-//
-// The viewport's YOffset is preserved on rerenders that happen while a
-// search is active (n/N navigation) so focusSearchCursor can then jump
-// the viewport to the right line. A fresh result lands here via the
-// executeMsg path, which calls clearSearch → refreshJSON with an empty
-// query, so the GotoTop() we used to do stays accessible via that branch.
 func (m *Model) refreshJSON() {
+	if m.mode != viewJSON || m.result == nil {
+		return
+	}
+	m.ensureJSON()
+	if m.jsonColored == "" {
+		m.jsonColored = highlightJSON(m.jsonRaw)
+	}
 	if m.searchQuery == "" {
-		m.jsonView.SetContent(highlightJSON(m.jsonText))
+		m.jsonView.SetContent(m.jsonColored)
 		m.jsonView.GotoTop()
 		return
 	}
@@ -1541,7 +1477,7 @@ func (m *Model) refreshJSON() {
 	curHit := m.currentJSONHit()
 
 	rawLines := strings.Split(m.jsonRaw, "\n")
-	coloredLines := strings.Split(highlightJSON(m.jsonText), "\n")
+	coloredLines := strings.Split(m.jsonColored, "\n")
 	// Defensive: Chroma should produce one output line per input line,
 	// but if counts drift we fall back to plain text to avoid an index
 	// panic.
@@ -1571,6 +1507,20 @@ func (m Model) View() string {
 
 	status := m.renderStatus()
 	helpLine := m.helpModel.View(m.keys)
+	if !m.helpModel.ShowAll && m.focus == focusResults && !m.inspecting && !m.explainOpen {
+		helpLine = "? help · Tab SQL · / search · ^J table/json · yy copy · ^E CSV"
+		if m.mode == viewTable {
+			helpLine = "? help · v preview · p pin · C columns · t TSV · / search · ^J JSON · Tab SQL"
+		}
+		if m.page != nil {
+			helpLine = "? help · [/] page · P prefetch · / search · Tab SQL · ^J table/json · yy copy"
+		}
+	}
+	lines := strings.Split(helpLine, "\n")
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, max(1, m.width-2), "…")
+	}
+	helpLine = strings.Join(lines, "\n")
 
 	if m.historyOpen {
 		return strings.Join([]string{
@@ -1662,7 +1612,7 @@ func (m Model) View() string {
 			status,
 			m.renderEditor(),
 			m.renderResults(),
-			m.renderFooter(),
+			ansi.Truncate(m.renderFooter(), m.width, "…"),
 			helpBarStyle.Render(m.askHint()),
 		}, "\n")
 		return overlayAtCenter(base, dialog, m.width, m.height)
@@ -1695,7 +1645,7 @@ func (m Model) View() string {
 		status,
 		m.renderEditor(),
 		m.renderResults(),
-		m.renderFooter(),
+		ansi.Truncate(m.renderFooter(), m.width, "…"),
 		helpBarStyle.Render(helpLine),
 	}, "\n")
 }
@@ -1736,9 +1686,6 @@ func (m Model) renderStatus() string {
 		keyStyle.Render("model"),
 		m.formatModelStatus(),
 	)
-	// A 5th line surfaces the read-only flag so users can see at a
-	// glance whether writes will be blocked. "OFF" is rendered muted so
-	// the line is unobtrusive when the guard is intentionally disabled.
 	readOnlyLabel := keyStyle.Render("writes")
 	var readOnlyValue string
 	if m.isReadOnly {
@@ -1747,16 +1694,24 @@ func (m Model) renderStatus() string {
 		readOnlyValue = helpStyle.Render("allowed (F8 to lock)")
 	}
 	line5 := fmt.Sprintf("%s %s", readOnlyLabel, readOnlyValue)
-	body := statusStyle.Render(line1 + "\n" + line2 + "\n" + line3 + "\n" + line4 + "\n" + line5)
-
+	width := max(1, m.width-2)
+	lines := []string{line5, line1, line2, line3, line4}
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, width, "…")
+	}
+	var rows []string
+	for _, line := range lines {
+		last := len(rows) - 1
+		if last >= 0 && lipgloss.Width(rows[last])+3+lipgloss.Width(line) <= width {
+			rows[last] += "   " + line
+		} else {
+			rows = append(rows, line)
+		}
+	}
+	body := statusStyle.Render(strings.Join(rows, "\n"))
 	if m.isProduction {
-		// The banner stretches across the full inner width so it can
-		// never be confused with the regular status bar on narrow
-		// terminals. lipgloss .Width() sets a minimum rendered width;
-		// the inner padding already centres the text around it.
-		bannerText := "⚠  PRODUCTION  ⚠  — queries will run against a production database"
-		banner := productionBannerStyle.Width(m.width).Render(bannerText)
-		return banner + "\n" + body
+		bannerText := "⚠ PRODUCTION ⚠  Queries run against a production database"
+		return productionBannerStyle.Width(m.width).Render(ansi.Truncate(bannerText, width, "…")) + "\n" + body
 	}
 	return body
 }
@@ -1779,11 +1734,11 @@ func (m Model) formatModelStatus() string {
 func (m Model) renderEditor() string {
 	if m.focus == focusEditor {
 		if m.isProduction {
-			return productionBoxFocused.Render(m.editor.View())
+			return productionBoxFocused.Render(m.editorView())
 		}
-		return editorBoxFocused.Render(m.editor.View())
+		return editorBoxFocused.Render(m.editorView())
 	}
-	return editorBoxStyle.Render(m.editor.View())
+	return editorBoxStyle.Render(m.editorView())
 }
 
 func (m Model) renderAskDialog() string {
@@ -1922,16 +1877,23 @@ func (m Model) renderResults() string {
 	case m.inspecting:
 		body = jsonStyle.Render(m.inspectorVP.View())
 	case m.result == nil:
-		body = helpStyle.Render("(no results yet)")
+		body = helpStyle.Render("F5 run SQL · F10 paged · F2 browse schema")
 	case m.mode == viewTable:
-		body = m.table.View()
+		body = m.body
 	default:
 		body = jsonStyle.Render(m.jsonView.View())
 	}
-	return style.Render(body)
+	return style.Width(m.jsonView.Width).Height(m.jsonView.Height).MaxHeight(m.jsonView.Height + 2).Render(body)
 }
 
 func (m Model) renderFooter() string {
+	if m.filterInput != nil {
+		return m.filterInput.View() + " · Enter apply · Esc cancel"
+	}
+	if m.focus == focusEditor && m.flashMessage != "" {
+		return successStyle.Render(m.flashMessage)
+	}
+
 	if m.searchOpen {
 		// The input prompt replaces the normal footer while the user is
 		// typing a query. textinput renders its own "/" prefix (set in
@@ -1947,7 +1909,10 @@ func (m Model) renderFooter() string {
 	// larger canvas, and duplicating it in the footer just produces two
 	// side-by-side copies of the same message.
 	if m.executing {
-		return helpStyle.Render("running...")
+		return helpStyle.Render("running... · Esc stop waiting")
+	}
+	if m.schemaRefreshing {
+		return helpStyle.Render("refreshing schema…")
 	}
 	if m.explainOpen {
 		// Visual confirmation of the yank takes precedence so the user
@@ -1963,6 +1928,9 @@ func (m Model) renderFooter() string {
 		// duplicating it here would just produce two identical lines.
 		// Footer only shows a short hint about how to invoke explain.
 		hint := "error"
+		if m.page != nil {
+			hint += " · Esc return to page"
+		}
 		if m.canExplainError() {
 			hint += " · Tab → F6 to explain"
 		}
@@ -1974,6 +1942,9 @@ func (m Model) renderFooter() string {
 		// confirmation when they press yy inside the inspector.
 		if m.flashMessage != "" {
 			return successStyle.Render(m.flashMessage)
+		}
+		if m.cellPreview {
+			return successStyle.Render("cell · h/l scroll · j/k lines · yy copy · Esc close")
 		}
 		line := m.inspectorVP.YOffset + 1
 		total := m.inspectorVP.TotalLineCount()
@@ -1996,17 +1967,35 @@ func (m Model) renderFooter() string {
 		fmt.Sprintf("%d rows", len(m.result.Rows)),
 		fmt.Sprintf("%dms", m.duration.Milliseconds()),
 	}
+	if m.page != nil {
+		label := fmt.Sprintf("page %d", m.page.offset/pageSize+1)
+		if m.page.last {
+			label += " (last)"
+		}
+		if m.prefetchEnabled {
+			label += " · P prefetch on"
+		}
+		parts = append([]string{label, "^E export page"}, parts...)
+	}
 	if m.result.Updated > 0 {
 		parts = append(parts, fmt.Sprintf("%d updated", m.result.Updated))
 	}
 	if m.mode == viewJSON {
 		parts = append(parts, "json")
 	}
+	if m.searchQuery != "" {
+		count := m.currentHitCount()
+		status := fmt.Sprintf("search %q: 0 matches", m.searchQuery)
+		if count > 0 {
+			status = fmt.Sprintf("search %q: %d/%d · n/N", m.searchQuery, m.searchCursor+1, count)
+		}
+		parts = append([]string{status}, parts...)
+	}
 	// Cursor position indicator: row N/M · col K/L (<name>). Only shown
 	// when the results pane has focus and there is something to count,
 	// so the footer stays short during normal editor work.
 	if m.focus == focusResults && m.mode == viewTable && len(m.result.Rows) > 0 && len(m.result.Columns) > 0 {
-		rowIdx := m.table.Cursor()
+		rowIdx := m.row
 		if rowIdx < 0 {
 			rowIdx = 0
 		}
@@ -2018,18 +2007,17 @@ func (m Model) renderFooter() string {
 			col = len(m.result.Columns) - 1
 		}
 		parts = append(parts, fmt.Sprintf("row %d/%d", rowIdx+1, len(m.result.Rows)))
-		parts = append(parts, fmt.Sprintf("col %d/%d %s", col+1, len(m.result.Columns), m.result.Columns[col]))
-	}
-	if m.focus == focusResults {
-		parts = append(parts, "yy to copy")
-	}
-	if m.searchQuery != "" {
-		total := m.currentHitCount()
-		if total == 0 {
-			parts = append(parts, fmt.Sprintf("search %q: 0 matches", m.searchQuery))
-		} else {
-			parts = append(parts, fmt.Sprintf("search %q: %d/%d · n/N", m.searchQuery, m.searchCursor+1, total))
+		parts = append(parts, fmt.Sprintf("col %d/%d %s", col+1, len(m.result.Columns), runner.EscapeControl(m.result.Columns[col])))
+		if m.columnFilter != "" {
+			parts = append(parts, fmt.Sprintf("C columns %q", m.columnFilter))
 		}
+	}
+
+	if m.focus == focusResults {
+		if m.mode == viewTable {
+			parts = append(parts, "c copy cell", "v preview", "p pin", "C columns", "t TSV")
+		}
+		parts = append(parts, "yy to copy")
 	}
 	return successStyle.Render(strings.Join(parts, " · "))
 }
@@ -2513,29 +2501,34 @@ func (m *Model) scheduleFlashClear() tea.Cmd {
 	})
 }
 
-// copyResultContext picks the most useful payload for the current results
-// view and copies it to the system clipboard. Precedence:
-//
-//  1. explain overlay → the raw markdown explanation
-//  2. row inspector  → the JSON of the inspected row
-//  3. JSON view      → the full result as a JSON array
-//  4. table view     → the full result as CSV (the same format export uses)
-//
-// All paths surface a flashMessage on success and a lastErr on failure so
-// the footer makes the outcome obvious.
+func (m *Model) selectedCellText() string {
+	row, col := m.row, m.colCursor
+	if m.result == nil || row < 0 || row >= len(m.result.Rows) || col < 0 || col >= len(m.result.Columns) || col >= len(m.result.Rows[row]) {
+		return ""
+	}
+	value := m.result.Rows[row][col]
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return runner.FormatCell(value)
+}
+
 func (m *Model) copyResultContext() {
-	payload, label, err := m.yankPayload()
+	m.copyPayload(m.yankPayload())
+}
+
+func (m *Model) copyPayload(payload, label string, err error) {
 	if err != nil {
 		m.lastErr = err
 		m.flashMessage = ""
 		return
 	}
-	if strings.TrimSpace(payload) == "" {
+	if payload == "" {
 		m.lastErr = fmt.Errorf("nothing to copy")
 		m.flashMessage = ""
 		return
 	}
-	if err := clipboard.WriteAll(payload); err != nil {
+	if err := m.writeClipboard(payload); err != nil {
 		m.lastErr = fmt.Errorf("%w: %w", errClipboardCopy, err)
 		m.flashMessage = ""
 		return
@@ -2555,6 +2548,10 @@ func (m *Model) yankPayload() (string, string, error) {
 	switch {
 	case m.explainOpen:
 		return m.explainText, "explanation", nil
+	case m.lastErr != nil:
+		return m.lastErr.Error(), "error", nil
+	case m.inspecting && m.cellPreview:
+		return m.selectedCellText(), "cell", nil
 	case m.inspecting:
 		if m.result == nil {
 			return "", "", fmt.Errorf("nothing to copy")
@@ -2565,15 +2562,14 @@ func (m *Model) yankPayload() (string, string, error) {
 		}
 		return row, "row JSON", nil
 	case m.result != nil && m.mode == viewJSON:
-		return m.jsonText, "result JSON", nil
+		m.ensureJSON()
+		return m.jsonRaw, "result JSON", nil
 	case m.result != nil:
 		var sb strings.Builder
 		if err := m.result.WriteCSV(&sb); err != nil {
 			return "", "", fmt.Errorf("copy table: %w", err)
 		}
 		return sb.String(), "result CSV", nil
-	case m.lastErr != nil:
-		return m.lastErr.Error(), "error", nil
 	}
 	return "", "", fmt.Errorf("nothing to copy")
 }
@@ -2583,6 +2579,9 @@ func (m *Model) yankPayload() (string, string, error) {
 // search (vim muscle memory). Returns the cursor-blink command from the
 // textinput so the blinking caret starts immediately.
 func (m *Model) openSearch() tea.Cmd {
+	if m.lastErr != nil {
+		return nil
+	}
 	if m.result == nil {
 		// No results to search — surface the reason in the status line
 		// instead of silently swallowing the key. Schedule the
@@ -2609,12 +2608,6 @@ func (m *Model) cancelSearch() {
 // the table / JSON hit sets, and jumps to the first match in the current
 // view mode. Empty input clears the search entirely (behaves like Esc for
 // new searches but also wipes any previous query).
-//
-// Ordering note: alignSearchAnchors has to run *before* refreshTable because
-// refreshTable grows its column window around m.colCursor, and we need
-// that anchor pointing at the matched column first. focusSearchCursor then
-// runs *after* refreshTable because bubbles/table.SetRows (called inside
-// refreshTable) resets the row cursor as a side effect.
 func (m *Model) commitSearch() {
 	q := strings.TrimSpace(m.searchInput.Value())
 	m.searchOpen = false
@@ -2627,8 +2620,7 @@ func (m *Model) commitSearch() {
 	m.runSearch()
 	m.searchCursor = 0
 	m.alignSearchAnchors()
-	m.refreshTable()
-	m.refreshJSON()
+	m.refreshActive()
 	m.focusSearchCursor()
 	total := m.currentHitCount()
 	if total == 0 {
@@ -2642,21 +2634,39 @@ func (m *Model) commitSearch() {
 // highlights. Called from commitSearch("" ), executeMsg (new results), and
 // the explicit Esc-clear path.
 func (m *Model) clearSearch() {
+	m.cancelSearch()
 	m.searchQuery = ""
 	m.tableHits = nil
 	m.jsonHits = nil
 	m.searchCursor = 0
 	m.searchInput.SetValue("")
-	m.refreshTable()
-	m.refreshJSON()
+	m.refreshActive()
 }
 
-// runSearch recomputes hits for both modes against the current result +
-// jsonRaw. The computation is mode-agnostic so a later Ctrl+J toggle can
-// reuse the pre-computed slice without re-scanning the data.
+func (m *Model) refreshActive() {
+	if m.mode == viewJSON {
+		m.refreshJSON()
+	} else {
+		m.refreshTable()
+	}
+}
+
 func (m *Model) runSearch() {
+	if m.mode == viewJSON {
+		m.ensureJSON()
+		m.jsonHits = computeJSONHits(m.jsonRaw, m.searchQuery)
+		return
+	}
 	m.tableHits = computeTableHits(m.result, m.searchQuery)
-	m.jsonHits = computeJSONHits(m.jsonRaw, m.searchQuery)
+	if m.columnFilter != "" {
+		filtered := m.tableHits[:0]
+		for _, h := range m.tableHits {
+			if slices.Contains(m.columns, h.cell) {
+				filtered = append(filtered, h)
+			}
+		}
+		m.tableHits = filtered
+	}
 }
 
 // currentHitCount returns the number of hits relevant to the active view.
@@ -2681,8 +2691,7 @@ func (m *Model) nextHit(delta int) {
 	}
 	m.searchCursor = ((m.searchCursor+delta)%total + total) % total
 	m.alignSearchAnchors()
-	m.refreshTable()
-	m.refreshJSON()
+	m.refreshActive()
 	m.focusSearchCursor()
 }
 
@@ -2690,7 +2699,7 @@ func (m *Model) nextHit(delta int) {
 // the respective mode, or nil when the search is inactive or the cursor
 // is out of range. Used by the rendering helpers to decide which span to
 // paint with the "current" colour.
-func (m Model) currentTableHit() *tableHit {
+func (m *Model) currentTableHit() *tableHit {
 	if m.searchQuery == "" || len(m.tableHits) == 0 {
 		return nil
 	}
@@ -2701,7 +2710,7 @@ func (m Model) currentTableHit() *tableHit {
 	return &hit
 }
 
-func (m Model) currentJSONHit() *jsonHit {
+func (m *Model) currentJSONHit() *jsonHit {
 	if m.searchQuery == "" || len(m.jsonHits) == 0 {
 		return nil
 	}
@@ -2712,15 +2721,6 @@ func (m Model) currentJSONHit() *jsonHit {
 	return &hit
 }
 
-// alignSearchAnchors updates the pieces of view state that refreshTable /
-// refreshJSON consult when they rebuild their content, so that a subsequent
-// refresh lays out the right column window / highlights around the active
-// hit. Must run *before* the refresh helpers; focusSearchCursor then sets
-// the actual cursor position inside the freshly refreshed views.
-//
-// Concretely: refreshTable grows its column window around m.colCursor, so
-// we have to move that anchor first; otherwise the matched cell can be
-// completely outside the visible columns when the refresh runs.
 func (m *Model) alignSearchAnchors() {
 	if m.mode == viewJSON {
 		return
@@ -2731,35 +2731,16 @@ func (m *Model) alignSearchAnchors() {
 	}
 	if m.result != nil && hit.cell >= 0 && hit.cell < len(m.result.Columns) {
 		m.colCursor = hit.cell
+		m.row = hit.row
 	}
 }
 
-// focusSearchCursor lands the actual cursor on the current hit after the
-// refresh helpers have rebuilt the views. Table mode uses the bubbles/table
-// row cursor (which scrolls the inner viewport automatically); JSON mode
-// sets the viewport YOffset so the matched line is roughly centred.
-//
-// Split from alignSearchAnchors because bubbles/table.SetRows — called by
-// refreshTable — resets the row cursor as a side effect, so the row cursor
-// must be applied *after* refresh.
 func (m *Model) focusSearchCursor() {
 	if m.mode == viewJSON {
-		hit := m.currentJSONHit()
-		if hit == nil {
-			return
+		if hit := m.currentJSONHit(); hit != nil {
+			m.jsonView.SetYOffset(max(0, hit.line-m.jsonView.Height/2))
 		}
-		target := hit.line - m.jsonView.Height/2
-		if target < 0 {
-			target = 0
-		}
-		m.jsonView.SetYOffset(target)
-		return
 	}
-	hit := m.currentTableHit()
-	if hit == nil {
-		return
-	}
-	m.table.SetCursor(hit.row)
 }
 
 // canExplainError reports whether the current error is something Bedrock can
@@ -3034,6 +3015,7 @@ func (m *Model) updateModelPicker(msg tea.KeyMsg) tea.Cmd {
 	case "enter":
 		if item, ok := m.modelList.SelectedItem().(modelItem); ok {
 			m.bedrockModel = item.model.ID
+			m.layout()
 			if err := m.persistBedrockSettings(); err != nil {
 				log.Printf("save bedrock model failed: %v", err)
 			}
@@ -3053,7 +3035,7 @@ func (m *Model) updateModelPicker(msg tea.KeyMsg) tea.Cmd {
 		m.pendingAskPrompt = ""
 		return nil
 	}
-	drivePicker(&m.modelList, msg)
+	drivePicker(m.modelList, msg)
 	return nil
 }
 
@@ -3086,7 +3068,7 @@ func (m *Model) updateProfilePicker(msg tea.KeyMsg) tea.Cmd {
 		m.flashMessage = ""
 		return nil
 	}
-	drivePicker(&m.profileList, msg)
+	drivePicker(m.profileList, msg)
 	return nil
 }
 
@@ -3152,6 +3134,7 @@ func (m *Model) applyProfileSwitch(profile string, cfg aws.Config) tea.Cmd {
 		m.target.cluster = ps.Cluster
 		m.target.secret = ps.Secret
 		m.target.database = ps.Database
+		m.layout()
 		m.flashMessage = "profile: " + profile + " · " + shortARN(ps.Cluster)
 		return tea.Batch(
 			m.scoped(fetchSchemaCmd(m.client, m.target)),
@@ -3229,7 +3212,7 @@ func (m *Model) updateClusterPicker(msg tea.KeyMsg) tea.Cmd {
 		m.flashMessage = ""
 		return nil
 	}
-	drivePicker(&m.clusterList, msg)
+	drivePicker(m.clusterList, msg)
 	return nil
 }
 
@@ -3277,7 +3260,7 @@ func (m *Model) updateSecretPicker(msg tea.KeyMsg) tea.Cmd {
 		m.flashMessage = ""
 		return nil
 	}
-	drivePicker(&m.secretList, msg)
+	drivePicker(m.secretList, msg)
 	return nil
 }
 
@@ -3459,7 +3442,7 @@ func (m *Model) updateDatabasePicker(msg tea.KeyMsg) tea.Cmd {
 		m.flashMessage = "cluster switch cancelled"
 		return nil
 	}
-	drivePicker(&m.databaseList, msg)
+	drivePicker(m.databaseList, msg)
 	return nil
 }
 
@@ -3514,20 +3497,25 @@ func (m *Model) finalizeTargetSwitch(database string) tea.Cmd {
 // here rather than by those (now ignored) result messages.
 func (m *Model) resetSessionState() {
 	m.sessionGen++
-	m.executing = false
+	m.cancelSQL()
+	m.discardPrefetch()
+	m.prefetchEnabled = false
 	m.askExecuting = false
 	m.explainExecuting = false
 	m.aiBusyLabel = ""
 
 	m.result = nil
-	m.jsonRaw = ""
-	m.jsonText = ""
+	m.resetResultView()
 	m.lastErr = nil
 	m.lastSQL = ""
+	m.page = nil
 	m.inspecting = false
 	m.explainOpen = false
 	m.explainText = ""
+	m.schemaRefreshing = false
 	m.snapshot = nil
+	m.editorTools = editorTools{}
+	m.layout()
 	m.aictx = ""
 	m.askChat = nil
 	m.clearSearch()
@@ -3620,6 +3608,7 @@ func (m *Model) updateLanguagePicker(msg tea.KeyMsg) tea.Cmd {
 	case "enter":
 		if item, ok := m.languageList.SelectedItem().(languageItem); ok {
 			m.bedrockLanguage = item.option.Code
+			m.layout()
 			if err := m.persistBedrockSettings(); err != nil {
 				log.Printf("save bedrock language failed: %v", err)
 			}
@@ -3633,7 +3622,7 @@ func (m *Model) updateLanguagePicker(msg tea.KeyMsg) tea.Cmd {
 		m.pendingAskPrompt = ""
 		return nil
 	}
-	drivePicker(&m.languageList, msg)
+	drivePicker(m.languageList, msg)
 	return nil
 }
 
@@ -3673,6 +3662,7 @@ func (m *Model) loadReadOnlyFlag() {
 // exists on disk as a default-safe placeholder.
 func (m *Model) toggleReadOnly() tea.Cmd {
 	m.isReadOnly = !m.isReadOnly
+	m.layout()
 	if err := m.persistIsReadOnly(m.isReadOnly); err != nil {
 		log.Printf("save is_read_only failed: %v", err)
 	}
@@ -3699,11 +3689,11 @@ func (m *Model) persistIsReadOnly(value bool) error {
 // startRun is the common execution kickoff called by both the direct
 // F5/^R path and the post-confirmation path. It flips the spinner state
 // and dispatches runStatement in a single tea.Cmd.
-func (m *Model) startRun(sql string) tea.Cmd {
+func (m *Model) startRun(sql string, page *resultPage) tea.Cmd {
 	m.executing = true
 	m.lastErr = nil
 	m.flashMessage = ""
-	return tea.Batch(m.spin.Tick, m.scoped(runStatement(m.client, m.target, sql, m.isReadOnly)))
+	return tea.Batch(m.spin.Tick, m.requestResult(sql, page))
 }
 
 // updateConfirmRunPrompt handles input while the destructive-statement
@@ -3716,7 +3706,7 @@ func (m *Model) updateConfirmRunPrompt(msg tea.KeyMsg) tea.Cmd {
 		sql := m.pendingConfirmSQL
 		m.confirmRunReason = ""
 		m.pendingConfirmSQL = ""
-		return m.startRun(sql)
+		return m.startRun(sql, nil)
 	case "esc", "n", "N", "ctrl+c":
 		m.confirmRunReason = ""
 		m.pendingConfirmSQL = ""
@@ -3740,6 +3730,6 @@ func (m *Model) applyAskResult(prompt, sql string) {
 	m.editor.CursorEnd()
 	m.focus = focusEditor
 	m.editor.Focus()
-	m.table.Blur()
+
 	m.flashMessage = "AI generated SQL replaced editor (review then F5)"
 }
