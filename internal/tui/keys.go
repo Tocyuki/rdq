@@ -19,6 +19,7 @@ type keyMap struct {
 	Ask              key.Binding
 	Assist           key.Binding
 	SwitchModel      key.Binding
+	ModelOnly        key.Binding
 	SwitchLanguage   key.Binding
 	SwitchTarget     key.Binding
 	SwitchSecret     key.Binding
@@ -71,9 +72,10 @@ func defaultKeyMap() keyMap {
 			key.WithKeys("f6"),
 			key.WithHelp("F6", "review / analyze / explain"),
 		),
+		ModelOnly: key.NewBinding(key.WithKeys("f11"), key.WithHelp("F11", "model")),
 		SwitchModel: key.NewBinding(
 			key.WithKeys("ctrl+o"),
-			key.WithHelp("^O", "switch model"),
+			key.WithHelp("^O", "AI provider"),
 		),
 		SwitchLanguage: key.NewBinding(
 			key.WithKeys("ctrl+l"),
@@ -137,7 +139,7 @@ func (k keyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Run, k.RunPaged, k.Focus, k.ToggleView, k.Inspect},
 		{k.Schema, k.Complete, k.Format, k.Statement, k.Refresh},
-		{k.Ask, k.Assist, k.EditAictx, k.SwitchModel, k.SwitchLanguage},
+		{k.Ask, k.Assist, k.EditAictx, k.SwitchModel, k.ModelOnly, k.SwitchLanguage},
 		{k.SwitchProfile, k.SwitchTarget, k.SwitchSecret, k.ToggleProduction, k.ToggleReadOnly},
 		{k.History, k.ExportCSV, k.Clear, k.Help, k.Quit},
 	}

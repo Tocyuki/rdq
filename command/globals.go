@@ -1,6 +1,9 @@
 package command
 
-import "github.com/aws/aws-sdk-go-v2/aws"
+import (
+	"github.com/Tocyuki/rdq/internal/ai"
+	"github.com/aws/aws-sdk-go-v2/aws"
+)
 
 type Globals struct {
 	ReadOnly        bool
@@ -19,6 +22,7 @@ type Globals struct {
 	ClusterArn      string
 	SecretArn       string
 	Database        string
+	AI              ai.Config
 	BedrockModel    string
 	BedrockLanguage string
 }

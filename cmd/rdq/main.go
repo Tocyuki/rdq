@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Tocyuki/rdq/command"
+	"github.com/Tocyuki/rdq/internal/ai"
 	"github.com/Tocyuki/rdq/internal/awsauth"
 	"github.com/Tocyuki/rdq/internal/connection"
 	"github.com/Tocyuki/rdq/internal/state"
@@ -71,6 +72,9 @@ var cli struct {
 	Cluster         string `help:"RDS cluster ARN. Pass without a value to launch an interactive picker."`
 	Secret          string `help:"Secrets Manager secret ARN. Pass without a value to launch an interactive picker."`
 	Database        string `help:"Database name. Pass without a value to pick from history or enter manually."`
+	AIProvider      string `name:"ai-provider" enum:"bedrock,codex,pi" default:"bedrock" env:"RDQ_AI_PROVIDER" help:"AI provider for tui and ask (bedrock, codex or pi)."`
+	PiModel         string `name:"pi-model" env:"RDQ_PI_MODEL" help:"Optional Pi model (provider/id)."`
+	CodexModel      string `env:"RDQ_CODEX_MODEL" help:"Optional Codex model (defaults to Codex CLI selection)."`
 	BedrockModel    string `help:"Bedrock model ID for natural-language SQL generation in TUI. Overrides the cached model." env:"RDQ_BEDROCK_MODEL"`
 	BedrockLanguage string `help:"Language the AI uses when responding (e.g. Japanese, English). Overrides the cached language." env:"RDQ_BEDROCK_LANGUAGE"`
 	Debug           bool   `help:"Enable debug output." short:"d"`
@@ -118,6 +122,7 @@ func main() {
 	profile, err := resolveProfile(cli.Profile)
 	ctx.FatalIfErrorf(err)
 	globals := &command.Globals{
+		AI:      ai.Config{Provider: cli.AIProvider, CodexModel: cli.CodexModel, PiModel: cli.PiModel},
 		Profile: profile, Debug: cli.Debug, Agent: cli.Agent, NonInteractive: batch, Compact: cli.Compact,
 		Limit: cli.Limit, Offset: cli.Offset, MaxRows: cli.MaxRows, MaxBytes: cli.MaxBytes,
 	}

@@ -17,12 +17,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
-// bedrockTimeout caps how long a single Converse call is allowed to run.
+// aiTimeout caps how long a single AI call is allowed to run.
 // Mirrors internal/tui/ai.go askCmd so TUI and CLI agree on the wait.
-const bedrockTimeout = 90 * time.Second
+const aiTimeout = 90 * time.Second
 
 // AskCmd is the Kong struct for `rdq ask`. It turns a natural-language
-// prompt into SQL via Amazon Bedrock and then funnels the generated
+// prompt into SQL via the selected provider and then funnels the generated
 // statement through the same downstream pipeline exec uses (read-only
 // gate → destructive confirmation → Data API → history → render), so a
 // user who flips read-only on in the TUI sees identical behaviour here.
@@ -56,7 +56,7 @@ func (c *AskCmd) Run(globals *Globals) error {
 //
 //  1. Validate prompt and Bedrock model.
 //  2. Load the cached schema snapshot (if present); cache-miss is OK.
-//  3. Build the SQL-assistant system prompt and Converse with Bedrock.
+//  3. Build the SQL-assistant system prompt and call the selected provider.
 //  4. Detect the "all comments" fallback the system prompt uses when the
 //     model cannot generate runnable SQL — executing that would look like
 //     a silent success. Surface it as a user error instead.
@@ -83,7 +83,8 @@ func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, "rdq ask: provide a natural-language prompt as the positional argument.")
 		return exitUsage
 	}
-	if strings.TrimSpace(globals.BedrockModel) == "" {
+	external, model := globals.AI.External()
+	if external == nil && strings.TrimSpace(globals.BedrockModel) == "" {
 		if globals.Agent {
 			return AgentFailure(stdout, exitUsage, "MODEL_REQUIRED", "No Bedrock model configured.", "Pass --bedrock-model <id>.")
 		}
@@ -110,9 +111,15 @@ func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writ
 
 	systemPrompt := bedrock.BuildSystemPrompt(globals.Database, globals.BedrockLanguage, userContext, snapshot)
 
-	bedrockCtx, cancelBedrock := context.WithTimeout(context.Background(), bedrockTimeout)
-	defer cancelBedrock()
-	sql, err := c.askBedrock(bedrockCtx, globals.AWSConfig, globals.BedrockModel, systemPrompt, prompt)
+	aiCtx, cancelAI := context.WithTimeout(context.Background(), aiTimeout)
+	defer cancelAI()
+	var sql string
+	var err error
+	if external != nil {
+		sql, err = external.Ask(aiCtx, model, systemPrompt, []bedrock.Message{{Role: bedrock.RoleUser, Text: prompt}})
+	} else {
+		sql, err = c.askBedrock(aiCtx, globals.AWSConfig, globals.BedrockModel, systemPrompt, prompt)
+	}
 	if err != nil {
 		if globals.Agent {
 			if errors.Is(err, context.DeadlineExceeded) {

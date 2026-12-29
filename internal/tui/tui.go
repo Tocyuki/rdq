@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 
+	"github.com/Tocyuki/rdq/internal/ai"
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/history"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -24,6 +25,7 @@ type Config struct {
 	ClusterArn      string
 	SecretArn       string
 	Database        string
+	AI              ai.Config
 	BedrockModel    string
 	BedrockLanguage string
 }
@@ -59,8 +61,9 @@ func Run(cfg Config) error {
 		}
 	}
 
-	prog := tea.NewProgram(
-		newModel(client, tgt, store, bedrockClient, cfg.BedrockModel, cfg.BedrockLanguage, cfg.AWSConfig),
+	m := newModel(client, tgt, store, bedrockClient, cfg.BedrockModel, cfg.BedrockLanguage, cfg.AWSConfig)
+	m.ai = cfg.AI
+	prog := tea.NewProgram(m,
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)

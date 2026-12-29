@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Tocyuki/rdq/internal/ai"
 	"github.com/Tocyuki/rdq/internal/aictx"
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
@@ -139,6 +140,7 @@ type Model struct {
 	// needed; pendingAsk / pendingAssist chain the model picker into the
 	// follow-up flow automatically. snapshot holds the schema once it has
 	// loaded asynchronously.
+	ai              ai.Config
 	bedrockClient   *bedrock.Client
 	bedrockModel    string
 	bedrockLanguage string
@@ -164,6 +166,11 @@ type Model struct {
 	pendingAnalyzeBlob string
 	modelList          *list.Model
 	modelPickerOpen    bool
+	modelLoadID        uint64
+	pickingProvider    providerItem
+	piGroups           map[string][]bedrock.ModelInfo
+	modelOnly          bool
+	autoModel          bool
 	languageList       *list.Model
 	languagePickerOpen bool
 	pendingAsk         bool
@@ -182,7 +189,7 @@ type Model struct {
 
 	// AI error explanation overlay. When explainOpen is true the results
 	// pane shows the analysis in explainVP instead of the raw error.
-	// explainExecuting toggles the spinner during the Bedrock round trip;
+	// explainExecuting toggles the spinner during the AI round trip;
 	// lastSQL caches the most recently executed statement so the analyst
 	// has the source text even after the editor has changed. explainText
 	// keeps the raw markdown so vim-style yy can copy it to the clipboard.
@@ -658,23 +665,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.scheduleFlashClear())
 
 	case modelsLoadedMsg:
-		if msg.err != nil {
-			m.lastErr = fmt.Errorf("list bedrock models: %w", msg.err)
-			m.modelPickerOpen = false
-			m.pendingAsk = false
-			m.pendingAssist = nil
+		if msg.id != m.modelLoadID {
 			break
 		}
-		items := make([]list.Item, len(msg.models))
-		for i, model := range msg.models {
-			items[i] = modelItem{model: model}
+		// Keep keystrokes entered while the provider catalog was loading.
+		query := m.modelList.FilterValue()
+		cmds = append(cmds, m.showModels(msg))
+		if m.modelPickerOpen && query != "" {
+			applyPickerFilter(m.modelList, query)
 		}
-		m.modelList.SetItems(items)
-		// Filtering is driven by drivePicker via SetFilterText; just
-		// clear any leftover filter from the previous open so the list
-		// shows everything until the user types.
-		m.modelList.ResetFilter()
-
 	case askResultMsg:
 		m.askExecuting = false
 		if msg.err != nil {
@@ -942,6 +941,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 		// automatically from focus + pane contents.
 		return m.dispatchAssist(), true
 
+	case key.Matches(msg, m.keys.ModelOnly):
+		if cmd := m.openModelPicker(false); !m.modelPickerOpen {
+			return cmd, true
+		}
+		m.modelOnly = true
+		return m.discoverModels(providerItem(m.ai.Provider)), true
 	case key.Matches(msg, m.keys.SwitchModel):
 		return m.openModelPicker(false), true
 
@@ -1533,7 +1538,7 @@ func (m Model) View() string {
 	if m.modelPickerOpen {
 		return strings.Join([]string{
 			status,
-			m.modelList.View(),
+			m.modelPickerView(),
 			helpBarStyle.Render(helpLine),
 		}, "\n")
 	}
@@ -1716,15 +1721,40 @@ func (m Model) renderStatus() string {
 	return body
 }
 
-// formatModelStatus returns the human-friendly summary of the active Bedrock
+func (m *Model) aiClient() ai.Client {
+	if client, _ := m.ai.External(); client != nil {
+		return client
+	}
+	if m.bedrockClient == nil {
+		return nil
+	}
+	return m.bedrockClient
+}
+
+func (m Model) needsModel() bool {
+	client, _ := m.ai.External()
+	return client == nil && m.bedrockModel == ""
+}
+
+func (m *Model) aiModel() string {
+	if client, model := m.ai.External(); client != nil {
+		return model
+	}
+	return m.bedrockModel
+}
+
+// formatModelStatus returns the human-friendly summary of the active AI
 // model and response language. The shortened ID stays compact; an unset
 // model gets a hint pointing to the switch shortcut so users always know
 // how to pick one.
 func (m Model) formatModelStatus() string {
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		return helpStyle.Render("(^O to select)")
 	}
 	out := shortenModelID(m.bedrockModel)
+	if client, model := m.ai.External(); client != nil {
+		out = strings.TrimSpace(providerItem(m.ai.Provider).Title() + " " + model)
+	}
 	if m.bedrockLanguage != "" {
 		out += helpStyle.Render(" · " + m.bedrockLanguage)
 	}
@@ -2262,8 +2292,8 @@ func (m *Model) clearPendingAssist() {
 // Ask AI (natural-language SQL generation) lives on Ctrl+G and is
 // intentionally not part of this dispatcher.
 func (m *Model) dispatchAssist() tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
+	if m.aiClient() == nil {
+		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
 	}
 	if m.focus == focusResults {
@@ -2288,7 +2318,7 @@ func (m *Model) dispatchAssist() tea.Cmd {
 // Bedrock model has been chosen yet, the model picker chained via
 // pendingAssist so the user lands back in this flow afterwards.
 func (m *Model) openAssistOverlay(kind askKind, placeholder string) tea.Cmd {
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		m.pendingAssist = func(m *Model) tea.Cmd { return m.openAssistOverlay(kind, placeholder) }
 		return m.openModelPicker(false)
 	}
@@ -2329,11 +2359,11 @@ func (m *Model) openAnalyzePrompt() tea.Cmd {
 // startReviewFocused dispatches a SQL review against pendingReviewSQL.
 // focus may be empty for a balanced general review.
 func (m *Model) startReviewFocused(focus string) tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
+	if m.aiClient() == nil {
+		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
 	}
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		m.pendingAssist = func(m *Model) tea.Cmd { return m.startReviewFocused(focus) }
 		return m.openModelPicker(false)
 	}
@@ -2352,18 +2382,18 @@ func (m *Model) startReviewFocused(focus string) tea.Cmd {
 	m.aiBusyLabel = "reviewing SQL..."
 	m.flashMessage = ""
 	systemPrompt := bedrock.BuildReviewSystemPrompt(m.target.database, m.bedrockLanguage, m.aictx, m.snapshot)
-	cmd := m.scoped(reviewCmd(m.bedrockClient, m.bedrockModel, systemPrompt, m.pendingReviewSQL, focus))
+	cmd := m.scoped(reviewCmd(m.aiClient(), m.aiModel(), systemPrompt, m.pendingReviewSQL, focus))
 	return tea.Batch(m.spin.Tick, cmd)
 }
 
 // startAnalyzeFocused dispatches a result analysis against
 // pendingAnalyzeBlob. focus may be empty for a balanced overview.
 func (m *Model) startAnalyzeFocused(focus string) tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
+	if m.aiClient() == nil {
+		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
 	}
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		m.pendingAssist = func(m *Model) tea.Cmd { return m.startAnalyzeFocused(focus) }
 		return m.openModelPicker(false)
 	}
@@ -2380,7 +2410,7 @@ func (m *Model) startAnalyzeFocused(focus string) tea.Cmd {
 	m.aiBusyLabel = "analyzing result..."
 	m.flashMessage = ""
 	systemPrompt := bedrock.BuildAnalysisSystemPrompt(m.target.database, m.bedrockLanguage, m.aictx, m.snapshot)
-	cmd := m.scoped(analyzeCmd(m.bedrockClient, m.bedrockModel, systemPrompt, m.pendingAnalyzeSQL, m.pendingAnalyzeBlob, focus))
+	cmd := m.scoped(analyzeCmd(m.aiClient(), m.aiModel(), systemPrompt, m.pendingAnalyzeSQL, m.pendingAnalyzeBlob, focus))
 	return tea.Batch(m.spin.Tick, cmd)
 }
 
@@ -2749,7 +2779,7 @@ func (m *Model) focusSearchCursor() {
 // check is used by the F8 explain shortcut and by the status bar hint to
 // decide whether the operation is offered to the user.
 func (m Model) canExplainError() bool {
-	if m.lastErr == nil || m.bedrockClient == nil {
+	if m.lastErr == nil || m.aiClient() == nil {
 		return false
 	}
 	if errors.Is(m.lastErr, runner.ErrEmptySQL) {
@@ -2767,11 +2797,11 @@ func (m Model) canExplainError() bool {
 // flow on confirmation. The failed SQL / error are captured up front
 // because openModelPicker clears lastErr for its own status line.
 func (m *Model) startExplain() tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
+	if m.aiClient() == nil {
+		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
 	}
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		failedSQL, failedErr := m.lastSQL, m.lastErr
 		m.pendingAssist = func(m *Model) tea.Cmd {
 			m.lastSQL, m.lastErr = failedSQL, failedErr
@@ -2789,34 +2819,74 @@ func (m *Model) startExplain() tea.Cmd {
 	m.aiBusyLabel = "analyzing error..."
 	m.flashMessage = ""
 	conv := []bedrock.Message{{Role: bedrock.RoleUser, Text: userPrompt}}
-	return tea.Batch(m.spin.Tick, m.scoped(explainCmd(m.bedrockClient, m.bedrockModel, systemPrompt, conv)))
+	return tea.Batch(m.spin.Tick, m.scoped(explainCmd(m.aiClient(), m.aiModel(), systemPrompt, conv)))
 }
 
 // startAsk is the entry point for the Ctrl+G shortcut. It always opens the
 // natural-language input first; if the user submits before choosing a model,
 // the submit path will open the model picker and resume with the typed prompt.
 func (m *Model) startAsk() tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
+	if m.aiClient() == nil {
+		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
 	}
 	return m.openAskInput()
 }
 
-// openModelPicker shows the Bedrock model selection list. When pendingAsk
-// is true the picker chains into the ask input on selection; otherwise the
-// user lands back in normal mode after picking. Used by both Ctrl+G (first
-// time) and Ctrl+O (manual switch).
+type providerItem string
+
+const (
+	bedrockChoice providerItem = ai.Bedrock
+	codexChoice   providerItem = ai.Codex
+	piChoice      providerItem = ai.Pi
+)
+
+func (i providerItem) Title() string {
+	switch i {
+	case piChoice:
+		return "Pi Agent"
+	case codexChoice:
+		return "Codex"
+	default:
+		return "Amazon Bedrock"
+	}
+}
+func (i providerItem) FilterValue() string { return i.Title() }
+func (i providerItem) Description() string {
+	if i == piChoice {
+		return "Send database context to your configured Pi provider and extensions"
+	}
+	if i == codexChoice {
+		return "ChatGPT plan · sends AI requests and database context to OpenAI"
+	}
+	return "Browse models in the current AWS region"
+}
+
+// Choose the provider locally so external AI never requires Bedrock permissions.
 func (m *Model) openModelPicker(pendingAsk bool) tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
-		return nil
+	if m.askExecuting || m.explainExecuting {
+		m.flashMessage = "Wait for the AI request to finish before switching"
+		return m.scheduleFlashClear()
 	}
 	m.modelPickerOpen = true
+	m.modelOnly = false
+	m.autoModel = false
+	m.piGroups = nil
 	m.pendingAsk = pendingAsk
 	m.lastErr = nil
 	m.flashMessage = ""
-	return loadModelsCmd(m.bedrockClient)
+	items := []list.Item{bedrockChoice, codexChoice, piChoice}
+	m.modelList.Title = "AI provider (Enter: choose model · Tab: auto · Esc: cancel)"
+	m.modelList.ResetFilter()
+	m.modelList.SetItems(items)
+	m.modelList.ResetSelected()
+	for idx, item := range items {
+		if item == providerItem(m.ai.Provider) {
+			m.modelList.Select(idx)
+			break
+		}
+	}
+	return nil
 }
 
 // openAskInput reveals the natural-language input overlay and gives it
@@ -2886,7 +2956,7 @@ func (m *Model) updateAskInput(msg tea.KeyMsg) tea.Cmd {
 }
 
 // submitAskInput finalises whatever assist mode the overlay is in and
-// dispatches the appropriate Bedrock call. Empty prompts are allowed for
+// dispatches the appropriate AI call. Empty prompts are allowed for
 // review / analyze (the model produces a balanced general response) but
 // rejected for the generate path because there is nothing to translate.
 func (m *Model) submitAskInput() tea.Cmd {
@@ -2916,7 +2986,7 @@ func (m *Model) submitAskInput() tea.Cmd {
 	if m.askExecuting {
 		return nil
 	}
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		m.pendingAskPrompt = prompt
 		m.askOpen = false
 		m.askInput.Blur()
@@ -2926,11 +2996,11 @@ func (m *Model) submitAskInput() tea.Cmd {
 }
 
 func (m *Model) startAskPrompt(prompt string) tea.Cmd {
-	if m.bedrockClient == nil {
-		m.lastErr = fmt.Errorf("bedrock client is not configured")
+	if m.aiClient() == nil {
+		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
 	}
-	if m.bedrockModel == "" {
+	if m.needsModel() {
 		m.pendingAskPrompt = prompt
 		return m.openModelPicker(true)
 	}
@@ -2942,7 +3012,7 @@ func (m *Model) startAskPrompt(prompt string) tea.Cmd {
 	// Defensive copy so the goroutine can't observe a slice that the
 	// askResultMsg handler is about to mutate.
 	conv := askConversationWithCurrentSQL(m.askChat, m.editor.Value(), prompt)
-	return tea.Batch(m.spin.Tick, m.scoped(askCmd(m.bedrockClient, m.bedrockModel, systemPrompt, conv, prompt)))
+	return tea.Batch(m.spin.Tick, m.scoped(askCmd(m.aiClient(), m.aiModel(), systemPrompt, conv, prompt)))
 }
 
 func askConversationWithCurrentSQL(messages []bedrock.Message, currentSQL, prompt string) []bedrock.Message {
@@ -3007,28 +3077,29 @@ func (m *Model) submitAictxInput() tea.Cmd {
 	return saveAictxCmd(m.target.cluster, m.target.database, m.aictxInput.Value())
 }
 
-// updateModelPicker handles input while the Bedrock model picker is open.
-// Enter selects the highlighted model, persists it to state, and (if
-// pendingAsk is set) chains directly into the ask input.
+// Commit a provider change only after a usable selection. Cancelling
+// model discovery leaves the active provider and the conversation intact.
 func (m *Model) updateModelPicker(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
-	case "enter":
-		if item, ok := m.modelList.SelectedItem().(modelItem); ok {
-			m.bedrockModel = item.model.ID
-			m.layout()
-			if err := m.persistBedrockSettings(); err != nil {
-				log.Printf("save bedrock model failed: %v", err)
-			}
-			m.modelPickerOpen = false
-			// First-run flow: a fresh model selection without a cached
-			// language gets routed through the language picker before
-			// chaining into the pending follow-up.
-			if m.bedrockLanguage == "" {
-				return m.openLanguagePicker()
-			}
-			return m.continuePending(item.model.Name)
+	case "tab":
+		if provider, ok := m.modelList.SelectedItem().(providerItem); ok {
+			m.autoModel = true
+			return m.discoverModels(provider)
 		}
+		return nil
+	case "enter":
+		switch item := m.modelList.SelectedItem().(type) {
+		case providerItem:
+			return m.discoverModels(item)
+		case piGroup:
+			m.showModelItems(m.piGroups[string(item)], m.ai.PiModel)
+		case modelItem:
+			return m.selectAI(m.pickingProvider, item.model.ID)
+		}
+		return nil
 	case "esc":
+		m.modelLoadID++
+		m.piGroups = nil
 		m.modelPickerOpen = false
 		m.pendingAsk = false
 		m.pendingAssist = nil
@@ -3037,6 +3108,39 @@ func (m *Model) updateModelPicker(msg tea.KeyMsg) tea.Cmd {
 	}
 	drivePicker(m.modelList, msg)
 	return nil
+}
+
+func (m *Model) selectAI(provider providerItem, modelID string) tea.Cmd {
+	if provider == "" {
+		provider = bedrockChoice
+	}
+	oldGroup, _, _ := strings.Cut(m.ai.PiModel, "/")
+	newGroup, _, _ := strings.Cut(modelID, "/")
+	if m.ai.Provider != string(provider) || (provider == piChoice && oldGroup != newGroup) {
+		m.askChat = nil
+	}
+	m.ai.Provider = string(provider)
+	m.modelPickerOpen = false
+	m.piGroups = nil
+	switch provider {
+	case codexChoice:
+		m.ai.CodexModel = modelID
+	case piChoice:
+		m.ai.PiModel = modelID
+	case bedrockChoice:
+		m.bedrockModel = modelID
+		if err := m.persistBedrockSettings(); err != nil {
+			log.Printf("save bedrock model failed: %v", err)
+		}
+	}
+	m.layout()
+	if m.bedrockLanguage == "" {
+		return m.openLanguagePicker()
+	}
+	if provider != bedrockChoice {
+		return m.continuePending(provider.Title() + " " + modelID)
+	}
+	return m.continuePending(modelID)
 }
 
 // openProfilePicker fires off an async ListProfiles scan of the local AWS
@@ -3583,9 +3687,9 @@ func (m *Model) continuePending(modelName string) tea.Cmd {
 		return resume(m)
 	}
 	if modelName != "" {
-		m.flashMessage = "bedrock model: " + modelName
+		m.flashMessage = "AI: " + modelName
 	} else {
-		m.flashMessage = "bedrock language: " + m.bedrockLanguage
+		m.flashMessage = "AI language: " + m.bedrockLanguage
 	}
 	return nil
 }
@@ -3636,7 +3740,9 @@ func (m *Model) persistBedrockSettings() error {
 	}
 	model, lang := m.bedrockModel, m.bedrockLanguage
 	return state.UpdateProfile(m.target.profile, func(ps *state.ProfileState) {
-		ps.BedrockModel = model
+		if client, _ := m.ai.External(); client == nil {
+			ps.BedrockModel = model
+		}
 		ps.BedrockLanguage = lang
 	})
 }

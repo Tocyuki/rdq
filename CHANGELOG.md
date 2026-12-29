@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Codex with ChatGPT login and Pi Agent alongside Bedrock for TUI assistance and `rdq ask`.
+- Choose an AI provider with Ctrl+O, search its live model catalog with F11, or press Tab in the provider picker to select a model automatically.
 - Add structured `--agent` output, non-interactive target resolution, local `status` and `check`, and live `schema` commands.
 - Add paged reads, CSV and JSONL streaming, compact JSON and output limits.
 - Add editor completion, SQL formatting, statement execution, schema browsing, result navigation, cell preview and copying.
