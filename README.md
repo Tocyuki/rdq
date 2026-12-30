@@ -68,6 +68,12 @@ Provider switches clear AI chat history and preserve editor SQL, which can be in
 
 **Data shared with the selected provider** can include the database name, cached schema, AI context, conversation and SQL. F6 can also send result rows or database errors. With Pi, active extensions can also receive this context. Use AI only where sharing this data is permitted. A dry run still sends the generation request and may incur charges or consume plan usage.
 
+#### When the AI cannot see your tables
+
+Press `F2` to check which tables and columns rdq can see. Press `F12` to reload the schema. The TUI keeps a generation request in the editor until a non-empty schema is available. Press Enter to submit after the schema loads.
+
+If the Data API reports an invalid secret, use `Ctrl+\` to select a database credential containing `username` and `password`, then confirm the database. Look for a least-privilege database user. The regional list shows matching `rds-db-credentials/<cluster-resource-id>/...` names first. Confirm the user before selecting it. You can also restart with `rdq --secret` to bypass the saved secret.
+
 #### AI actions
 
 - **Ask AI** (`^G`) — opens an in-place natural-language popup. If the editor already has SQL, the model revises or rewrites that SQL; if it is empty, the model creates a query from scratch. The generated SQL **replaces** the editor contents. Multi-turn chat history is preserved within a session, so follow-ups like "now sort by created_at desc" inherit context. The chat resets when you switch cluster or profile (the previous schema no longer applies). Failed prompts are automatically removed from the history so retries do not duplicate turns
@@ -461,7 +467,7 @@ The `skills` subcommand does **not** need AWS credentials. Powered by
 | --- | --- |
 | `~/.rdq/state.json` | Per-profile cache: cluster ARN, secret ARN, database, Bedrock model, response language, cluster→secret map, database history, plus the `isReadOnly` / `isProduction` safety flags |
 | `~/.rdq/history.jsonl` | SQL execution history (append-only JSONL); each entry stores its profile + database so the picker can filter |
-| `~/.rdq/schema/<hash>.json` | Cached `information_schema` snapshot per (cluster, database) pair |
+| `~/.rdq/schema/<hash>.json` | Cached `information_schema` snapshot per (cluster, database) pair, reused only with the same secret ARN |
 
 Override locations with `RDQ_STATE_FILE`, `RDQ_HISTORY_FILE`, `RDQ_SCHEMA_DIR` if needed.
 

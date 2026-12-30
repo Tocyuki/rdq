@@ -13,6 +13,7 @@ import (
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
 	"github.com/Tocyuki/rdq/internal/runner"
+	"github.com/Tocyuki/rdq/internal/schema"
 	"github.com/Tocyuki/rdq/internal/state"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/charmbracelet/bubbles/list"
@@ -533,6 +534,7 @@ func TestReviewWithoutModelResumesAfterPicker(t *testing.T) {
 func TestAskSubmitWithoutModelPreservesPromptThroughPicker(t *testing.T) {
 	bd := &bedrock.Client{}
 	m := newModel(nil, target{}, nil, bd, "", "Japanese", aws.Config{})
+	m.snapshot = &schema.Snapshot{Columns: []schema.Column{{Table: "users", Name: "id"}}}
 	m.width, m.height = 100, 40
 	m.layout()
 	m.askOpen = true
@@ -2194,6 +2196,7 @@ func TestCopySelectedCell(t *testing.T) {
 func TestCodexSkipsBedrockPickerAndPreservesModel(t *testing.T) {
 	t.Setenv("RDQ_STATE_FILE", filepath.Join(t.TempDir(), "state.json"))
 	m := newModel(nil, target{profile: "demo"}, nil, nil, "", "Japanese", aws.Config{})
+	m.snapshot = &schema.Snapshot{Columns: []schema.Column{{Table: "users", Name: "id"}}}
 	m.ai.Provider = ai.Codex
 	if m.startAskPrompt("count") == nil || !m.askExecuting || m.modelPickerOpen || !strings.Contains(m.formatModelStatus(), "Codex") {
 		t.Fatal("expected Codex without a Bedrock model")
@@ -2303,6 +2306,7 @@ func TestSwitchAIProviderWithCtrlO(t *testing.T) {
 
 func TestChooseCodexForPendingAsk(t *testing.T) {
 	m := newModel(nil, target{}, nil, &bedrock.Client{}, "", "Japanese", aws.Config{})
+	m.snapshot = &schema.Snapshot{Columns: []schema.Column{{Table: "users", Name: "id"}}}
 	m.width, m.height = 110, 40
 	m.layout()
 	m.startAskPrompt("count")

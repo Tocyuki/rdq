@@ -408,7 +408,7 @@ func resolveSecret(ctx context.Context, cfg aws.Config, raw, cached string, clus
 	// Per-cluster cache: the user already paired this cluster with a
 	// secret (in TUI or in a previous CLI run) so reuse that pairing
 	// without consulting AWS at all.
-	if cluster.ARN != "" && clusterSecrets != nil {
+	if raw != bareFlags[2].sentinel && cluster.ARN != "" && clusterSecrets != nil {
 		if s := clusterSecrets[cluster.ARN]; s != "" {
 			if cli.Debug {
 				log.Printf("using cluster-cached secret %s for cluster %s", s, cluster.ARN)
@@ -440,7 +440,7 @@ func resolveSecret(ctx context.Context, cfg aws.Config, raw, cached string, clus
 		}
 	}
 
-	secrets, err := connection.ListSecrets(ctx, cfg)
+	secrets, err := connection.ListSecretChoices(ctx, cfg, cluster)
 	if err != nil {
 		return "", err
 	}

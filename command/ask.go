@@ -101,7 +101,7 @@ func runAsk(c *AskCmd, globals *Globals, stdin io.Reader, stdout, stderr io.Writ
 	var snapshot *schema.Snapshot
 	var userContext string
 	if globals.ClusterArn != "" && globals.Database != "" {
-		if snap, err := c.loadSchema(globals.ClusterArn, globals.Database); err == nil {
+		if snap, err := c.loadSchema(globals.ClusterArn, globals.Database); err == nil && snap.MatchesSecret(globals.SecretArn) {
 			snapshot = snap
 		}
 		if ctx, err := c.loadAictx(globals.ClusterArn, globals.Database); err == nil {

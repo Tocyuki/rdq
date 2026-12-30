@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Tocyuki/rdq/internal/ai"
@@ -17,7 +18,7 @@ import (
 
 // schemaLoadedMsg is delivered when the asynchronous information_schema
 // fetch finishes. The TUI uses Snapshot for AI prompt context; an error is
-// non-fatal and just means the prompt will be sent without schema.
+// non-fatal, but blocks SQL generation until the user fixes the connection.
 type schemaLoadedMsg struct {
 	manual   bool
 	snapshot *schema.Snapshot
@@ -109,7 +110,7 @@ func fetchSchemaCmd(client *rdsdata.Client, tgt target) tea.Cmd {
 func loadSchemaCmd(client *rdsdata.Client, tgt target, manual bool) tea.Cmd {
 	return func() tea.Msg {
 		if !manual {
-			if cached, err := schema.LoadCache(tgt.cluster, tgt.database); err == nil && cached != nil && len(cached.Columns) > 0 {
+			if cached, err := schema.LoadCache(tgt.cluster, tgt.database); err == nil && cached.MatchesSecret(tgt.secret) && len(cached.Columns) > 0 {
 				return schemaLoadedMsg{snapshot: cached}
 			}
 		}
@@ -118,6 +119,9 @@ func loadSchemaCmd(client *rdsdata.Client, tgt target, manual bool) tea.Cmd {
 		snap, err := schema.Fetch(ctx, client, tgt.cluster, tgt.secret, tgt.database)
 		if err != nil {
 			return schemaLoadedMsg{err: err, manual: manual}
+		}
+		if len(snap.Columns) == 0 {
+			return schemaLoadedMsg{err: errors.New("no visible application columns; check database and permissions"), manual: manual}
 		}
 		// Best-effort cache write; failures are silently ignored.
 		_ = schema.SaveCache(snap)
@@ -243,7 +247,7 @@ func loadSuggestedSecretsCmd(cfg aws.Config, cluster connection.ClusterInfo) tea
 		if len(suggestions) > 0 {
 			return secretsLoadedMsg{cluster: cluster, secrets: suggestions}
 		}
-		all, listErr := connection.ListSecrets(ctx, cfg)
+		all, listErr := connection.ListSecretChoices(ctx, cfg, cluster)
 		if listErr != nil {
 			combined := err
 			if combined == nil {

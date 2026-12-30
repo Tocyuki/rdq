@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -48,6 +49,54 @@ func ListSecrets(ctx context.Context, cfg aws.Config) ([]SecretInfo, error) {
 		}
 	}
 	return out, nil
+}
+
+// ListSecretChoices keeps every regional secret selectable. A matching
+// resource ID in a Query Editor secret name is a hint, not authorization
+// to automatically select a database user.
+func ListSecretChoices(ctx context.Context, cfg aws.Config, cluster ClusterInfo) ([]SecretInfo, error) {
+	all, err := ListSecrets(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cluster.ResourceID == "" && cluster.ARN != "" {
+		clusters, _ := ListClusters(ctx, cfg)
+		for _, candidate := range clusters {
+			if candidate.ARN == cluster.ARN {
+				cluster = candidate
+				break
+			}
+		}
+	}
+	prioritizeDBSecrets(all, cluster.ResourceID)
+	return all, nil
+}
+
+func prioritizeDBSecrets(all []SecretInfo, resourceID string) {
+	if resourceID == "" {
+		return
+	}
+	prefix := "rds-db-credentials/" + resourceID + "/"
+	matches := func(s SecretInfo) bool { return strings.HasPrefix(s.Name, prefix) }
+	slices.SortStableFunc(all, func(a, b SecretInfo) int {
+		if matches(a) == matches(b) {
+			return 0
+		}
+		if matches(a) {
+			return -1
+		}
+		return 1
+	})
+	for i, s := range all {
+		if !matches(s) {
+			break
+		}
+		user, _, _ := strings.Cut(strings.TrimPrefix(s.Name, prefix), "/")
+		all[i].Description = "Cluster DB user: " + user
+		if s.Description != "" {
+			all[i].Description += " · " + s.Description
+		}
+	}
 }
 
 // SuggestSecretsForCluster returns the Secrets Manager secrets that are

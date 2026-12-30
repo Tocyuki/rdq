@@ -25,6 +25,7 @@ import (
 // it here for the secret resolver to pre-select.
 type ClusterInfo struct {
 	Identifier          string
+	ResourceID          string
 	ARN                 string
 	Engine              string
 	Endpoint            string
@@ -50,6 +51,7 @@ func ListClusters(ctx context.Context, cfg aws.Config) ([]ClusterInfo, error) {
 			}
 			info := ClusterInfo{
 				Identifier: aws.ToString(c.DBClusterIdentifier),
+				ResourceID: aws.ToString(c.DbClusterResourceId),
 				ARN:        aws.ToString(c.DBClusterArn),
 				Engine:     aws.ToString(c.Engine),
 				Endpoint:   aws.ToString(c.Endpoint),
