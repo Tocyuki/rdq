@@ -15,6 +15,8 @@ func TestShortenModelID(t *testing.T) {
 		{"meta.llama3-70b-instruct-v1:0", "llama3-70b-instruct"},
 		{"apac.anthropic.claude-sonnet-4-20250514-v1:0", "claude-sonnet-4-20250514"},
 		{"plain-id", "plain-id"},
+		{"global.openai.gpt-6.3-astra", "gpt-6.3-astra"},
+		{"gpt-6.3-astra", "gpt-6.3-astra"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.in, func(t *testing.T) {
