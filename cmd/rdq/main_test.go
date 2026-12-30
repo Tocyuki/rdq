@@ -127,3 +127,26 @@ func TestPreScanBareFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldOfferProfile(t *testing.T) {
+	t.Setenv("AWS_DEFAULT_PROFILE", "")
+	for _, tc := range []struct {
+		name, profile            string
+		batch, interactive, want bool
+	}{
+		{"tui", "", false, true, true},
+		{"tui", "specified", false, true, false},
+		{"tui", "", false, false, false},
+		{"tui", "", true, true, false},
+		{"exec", "", false, true, false},
+		{"ask", "", false, true, false},
+	} {
+		if got := shouldOfferProfile(tc.name, tc.profile, tc.batch, tc.interactive); got != tc.want {
+			t.Errorf("%+v: got %t", tc, got)
+		}
+	}
+	t.Setenv("AWS_DEFAULT_PROFILE", "specified")
+	if shouldOfferProfile("tui", "", false, true) {
+		t.Fatal("must respect AWS_DEFAULT_PROFILE")
+	}
+}

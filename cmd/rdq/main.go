@@ -14,6 +14,7 @@ import (
 	"github.com/Tocyuki/rdq/internal/state"
 	"github.com/alecthomas/kong"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"golang.org/x/term"
 )
 
 // bareFlagSpec describes a flag that may be passed without a value, in which
@@ -152,13 +153,25 @@ func main() {
 		failCLI(true, 1, "CONFIG_ERROR", err.Error(), "Check the AWS profile and region.")
 	}
 	ctx.FatalIfErrorf(err)
-	globals.AWSConfig = cfg
 
 	// LoadConfig is lazy — it succeeds even when no credential provider
 	// can produce a value. Eagerly resolve credentials here so the user
 	// sees a friendly hint instead of the AWS SDK's raw "failed to
 	// refresh cached credentials" error on the first API call.
-	if _, credErr := cfg.Credentials.Retrieve(context.Background()); credErr != nil {
+	interactive := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+	_, credErr := cfg.Credentials.Retrieve(context.Background())
+	if credErr != nil && shouldOfferProfile(name, profile, batch, interactive) {
+		profiles, listErr := awsauth.ListProfiles()
+		ctx.FatalIfErrorf(listErr)
+		if len(profiles) > 0 {
+			profile, err = awsauth.SelectProfile(profiles)
+			ctx.FatalIfErrorf(err)
+			cfg, err = awsauth.LoadConfig(context.Background(), profile)
+			ctx.FatalIfErrorf(err)
+			_, credErr = cfg.Credentials.Retrieve(context.Background())
+		}
+	}
+	if credErr != nil {
 		if structured {
 			failCLI(true, 1, "CREDENTIALS_REQUIRED", "No AWS credentials available.", "Configure AWS credentials for the selected profile.")
 		}
@@ -174,6 +187,26 @@ func main() {
 		}
 		os.Exit(1)
 	}
+
+	if cfg.Region == "" {
+		cluster := cli.Cluster
+		if batch {
+			cluster = globals.ClusterArn
+		} else if profile != "" && (cluster == "" || cluster == bareFlags[1].sentinel) {
+			if st, loadErr := state.Load(); loadErr == nil {
+				cluster = st.Get(profile).Cluster
+			}
+		}
+		cfg.Region = awsauth.ClusterRegion(cluster)
+		if cfg.Region == "" && name == "tui" && interactive && !batch {
+			cfg.Region, err = awsauth.PromptRegion(cfg, os.Stdin, os.Stderr)
+			ctx.FatalIfErrorf(err)
+		}
+		if cfg.Region == "" && !(name == "ask" && cli.Ask.DryRun && cli.AIProvider != ai.Bedrock) {
+			failCLI(structured, 1, "CONFIG_ERROR", "No Aurora region configured. Set AWS_REGION or configure region in your AWS profile.", "Use the region hosting your Aurora cluster.")
+		}
+	}
+	globals.Profile, globals.AWSConfig = profile, cfg
 
 	if cli.Debug {
 		account, arn, err := awsauth.VerifyIdentity(context.Background(), cfg)
@@ -191,6 +224,12 @@ func main() {
 
 	err = ctx.Run(globals)
 	ctx.FatalIfErrorf(err)
+}
+
+// Only offer a fallback after the SDK credential chain fails. An explicit
+// profile must never be silently replaced, even when its SSO session expires.
+func shouldOfferProfile(name, profile string, batch, interactive bool) bool {
+	return name == "tui" && !batch && interactive && profile == "" && os.Getenv("AWS_DEFAULT_PROFILE") == ""
 }
 
 // needsConnection returns true when the selected subcommand requires a

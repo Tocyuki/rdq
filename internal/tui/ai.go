@@ -9,6 +9,7 @@ import (
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
 	"github.com/Tocyuki/rdq/internal/schema"
+	"github.com/Tocyuki/rdq/internal/state"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	tea "github.com/charmbracelet/bubbletea"
@@ -213,11 +214,19 @@ func loadProfilesCmd() tea.Cmd {
 // switchProfileCmd resolves a fresh aws.Config for the given profile via
 // the same loader the CLI uses on startup. Errors are surfaced via the
 // returned msg so the UI can show them without crashing.
-func switchProfileCmd(profile string) tea.Cmd {
+func switchProfileCmd(profile, currentRegion string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		cfg, err := awsauth.LoadConfig(ctx, profile)
+		if err == nil && cfg.Region == "" {
+			if st, loadErr := state.Load(); loadErr == nil {
+				cfg.Region = awsauth.ClusterRegion(st.Get(profile).Cluster)
+			}
+			if cfg.Region == "" {
+				cfg.Region = currentRegion
+			}
+		}
 		return profileSwitchedMsg{profile: profile, cfg: cfg, err: err}
 	}
 }

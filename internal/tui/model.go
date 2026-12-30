@@ -3164,7 +3164,7 @@ func (m *Model) updateProfilePicker(msg tea.KeyMsg) tea.Cmd {
 		if item, ok := m.profileList.SelectedItem().(profileItem); ok {
 			m.profilePickerOpen = false
 			m.flashMessage = "switching to profile " + item.name + "..."
-			return switchProfileCmd(item.name)
+			return switchProfileCmd(item.name, m.target.region)
 		}
 		return nil
 	case "esc":
