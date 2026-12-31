@@ -13,10 +13,12 @@ import (
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
 	"github.com/Tocyuki/rdq/internal/runner"
+	"github.com/Tocyuki/rdq/internal/schema"
 	"github.com/Tocyuki/rdq/internal/state"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 // makeResult builds a synthetic queryResult with the given column and row
@@ -533,6 +535,7 @@ func TestReviewWithoutModelResumesAfterPicker(t *testing.T) {
 func TestAskSubmitWithoutModelPreservesPromptThroughPicker(t *testing.T) {
 	bd := &bedrock.Client{}
 	m := newModel(nil, target{}, nil, bd, "", "Japanese", aws.Config{})
+	m.snapshot = &schema.Snapshot{Columns: []schema.Column{{Table: "users", Name: "id"}}}
 	m.width, m.height = 100, 40
 	m.layout()
 	m.askOpen = true
@@ -2194,6 +2197,7 @@ func TestCopySelectedCell(t *testing.T) {
 func TestCodexSkipsBedrockPickerAndPreservesModel(t *testing.T) {
 	t.Setenv("RDQ_STATE_FILE", filepath.Join(t.TempDir(), "state.json"))
 	m := newModel(nil, target{profile: "demo"}, nil, nil, "", "Japanese", aws.Config{})
+	m.snapshot = &schema.Snapshot{Columns: []schema.Column{{Table: "users", Name: "id"}}}
 	m.ai.Provider = ai.Codex
 	if m.startAskPrompt("count") == nil || !m.askExecuting || m.modelPickerOpen || !strings.Contains(m.formatModelStatus(), "Codex") {
 		t.Fatal("expected Codex without a Bedrock model")
@@ -2303,6 +2307,7 @@ func TestSwitchAIProviderWithCtrlO(t *testing.T) {
 
 func TestChooseCodexForPendingAsk(t *testing.T) {
 	m := newModel(nil, target{}, nil, &bedrock.Client{}, "", "Japanese", aws.Config{})
+	m.snapshot = &schema.Snapshot{Columns: []schema.Column{{Table: "users", Name: "id"}}}
 	m.width, m.height = 110, 40
 	m.layout()
 	m.startAskPrompt("count")
@@ -2364,5 +2369,22 @@ func TestSearchModelsWhileLoading(t *testing.T) {
 				t.Fatal("wrong filtered selection")
 			}
 		})
+	}
+}
+
+func TestProductionSchemaFailureLayout(t *testing.T) {
+	t.Setenv("RDQ_STATE_FILE", filepath.Join(t.TempDir(), "state"))
+	m := newModel(nil, target{profile: "example-production", region: "ap-northeast-1", cluster: "example-production-database-cluster", secret: "example-production-backend-secret-abcdef", database: "example"}, nil, nil, "global.openai.gpt-6.3-astra", "Japanese", aws.Config{})
+	m.isProduction = true
+	m.isReadOnly = true
+	m.productionPromptOpen = false
+	for _, width := range []int{80, 120, 144, 180} {
+		m.width, m.height = width, 36
+		m.layout()
+		updated, _ := m.Update(schemaLoadedMsg{err: errors.New(strings.Repeat("invalid credentials ", 20))})
+		view := updated.View()
+		if lipgloss.Width(view) > width || lipgloss.Height(view) != 36 || strings.Count(view, "Type SQL here") != 1 || !strings.Contains(view, "PRODUCTION") || !strings.Contains(view, "gpt-6.3-astra") || !strings.Contains(view, "Schema unavailable") {
+			t.Errorf("width %d: got %dx%d, placeholders %d", width, lipgloss.Width(view), lipgloss.Height(view), strings.Count(view, "Type SQL here"))
+		}
 	}
 }

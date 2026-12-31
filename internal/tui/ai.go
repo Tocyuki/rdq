@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Tocyuki/rdq/internal/ai"
@@ -9,6 +10,7 @@ import (
 	"github.com/Tocyuki/rdq/internal/bedrock"
 	"github.com/Tocyuki/rdq/internal/connection"
 	"github.com/Tocyuki/rdq/internal/schema"
+	"github.com/Tocyuki/rdq/internal/state"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	tea "github.com/charmbracelet/bubbletea"
@@ -16,7 +18,7 @@ import (
 
 // schemaLoadedMsg is delivered when the asynchronous information_schema
 // fetch finishes. The TUI uses Snapshot for AI prompt context; an error is
-// non-fatal and just means the prompt will be sent without schema.
+// non-fatal, but blocks SQL generation until the user fixes the connection.
 type schemaLoadedMsg struct {
 	manual   bool
 	snapshot *schema.Snapshot
@@ -108,7 +110,7 @@ func fetchSchemaCmd(client *rdsdata.Client, tgt target) tea.Cmd {
 func loadSchemaCmd(client *rdsdata.Client, tgt target, manual bool) tea.Cmd {
 	return func() tea.Msg {
 		if !manual {
-			if cached, err := schema.LoadCache(tgt.cluster, tgt.database); err == nil && cached != nil && len(cached.Columns) > 0 {
+			if cached, err := schema.LoadCache(tgt.cluster, tgt.database); err == nil && cached.MatchesSecret(tgt.secret) && len(cached.Columns) > 0 {
 				return schemaLoadedMsg{snapshot: cached}
 			}
 		}
@@ -117,6 +119,9 @@ func loadSchemaCmd(client *rdsdata.Client, tgt target, manual bool) tea.Cmd {
 		snap, err := schema.Fetch(ctx, client, tgt.cluster, tgt.secret, tgt.database)
 		if err != nil {
 			return schemaLoadedMsg{err: err, manual: manual}
+		}
+		if len(snap.Columns) == 0 {
+			return schemaLoadedMsg{err: errors.New("no visible application columns; check database and permissions"), manual: manual}
 		}
 		// Best-effort cache write; failures are silently ignored.
 		_ = schema.SaveCache(snap)
@@ -213,11 +218,19 @@ func loadProfilesCmd() tea.Cmd {
 // switchProfileCmd resolves a fresh aws.Config for the given profile via
 // the same loader the CLI uses on startup. Errors are surfaced via the
 // returned msg so the UI can show them without crashing.
-func switchProfileCmd(profile string) tea.Cmd {
+func switchProfileCmd(profile, currentRegion string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		cfg, err := awsauth.LoadConfig(ctx, profile)
+		if err == nil && cfg.Region == "" {
+			if st, loadErr := state.Load(); loadErr == nil {
+				cfg.Region = awsauth.ClusterRegion(st.Get(profile).Cluster)
+			}
+			if cfg.Region == "" {
+				cfg.Region = currentRegion
+			}
+		}
 		return profileSwitchedMsg{profile: profile, cfg: cfg, err: err}
 	}
 }
@@ -234,7 +247,7 @@ func loadSuggestedSecretsCmd(cfg aws.Config, cluster connection.ClusterInfo) tea
 		if len(suggestions) > 0 {
 			return secretsLoadedMsg{cluster: cluster, secrets: suggestions}
 		}
-		all, listErr := connection.ListSecrets(ctx, cfg)
+		all, listErr := connection.ListSecretChoices(ctx, cfg, cluster)
 		if listErr != nil {
 			combined := err
 			if combined == nil {

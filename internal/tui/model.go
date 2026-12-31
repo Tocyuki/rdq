@@ -20,6 +20,7 @@ import (
 	"github.com/atotto/clipboard"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
+	rdtypes "github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
@@ -101,6 +102,7 @@ type Model struct {
 	resultGrid
 	jsonColored      string
 	schemaRefreshing bool
+	schemaError      string
 	jsonView         viewport.Model
 	helpModel        help.Model
 	spin             spinner.Model
@@ -521,8 +523,7 @@ func newModel(client *rdsdata.Client, tgt target, store *history.Store, bedrockC
 
 // Init starts the spinner ticker and kicks off an asynchronous schema fetch
 // so the AI prompt has up-to-date table/column context when the user invokes
-// it. The TUI does not block on the fetch; if it is still running when the
-// user presses Ctrl+G we send a degraded prompt without schema.
+// it. The editor remains usable while SQL generation waits for metadata.
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		textarea.Blink,
@@ -632,15 +633,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.manual {
 			m.schemaRefreshing = false
-			m.flashMessage = "schema refreshed"
-			if msg.err != nil {
-				m.flashMessage = "schema refresh failed: " + runner.EscapeControl(msg.err.Error())
-			}
-			cmds = append(cmds, m.scheduleFlashClear())
+		}
+		if !msg.manual && msg.err != nil && m.snapshot != nil {
+			break
 		}
 		if msg.err != nil {
-			log.Printf("schema fetch failed: %v", msg.err)
+			var invalid *rdtypes.InvalidSecretException
+			if errors.As(msg.err, &invalid) {
+				m.schemaError = `Invalid DB secret. Use Ctrl+\ to select a secret with username and password.`
+			} else {
+				m.schemaError = "Schema unavailable. F12 to retry: " + runner.EscapeControl(msg.err.Error())
+			}
+			m.flashMessage = ""
 			break
+		}
+		m.schemaError = ""
+		if msg.manual {
+			m.flashMessage = fmt.Sprintf("schema refreshed: %d columns", len(msg.snapshot.Columns))
+			cmds = append(cmds, m.scheduleFlashClear())
 		}
 		m.snapshot = msg.snapshot
 		m.refreshEditorTools()
@@ -777,8 +787,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.secretList.SetItems(items)
 		m.secretList.ResetFilter()
+		m.secretList.ResetSelected()
 		if msg.fallback {
-			m.secretList.Title = "Secret (no cluster match — type to filter, Enter to select, Esc to cancel)"
+			m.secretList.Title = "DB secret (choose a database user, Enter to select, Esc to cancel)"
 		} else {
 			m.secretList.Title = "Secret (type to filter, Enter to select, Esc to cancel)"
 		}
@@ -1835,6 +1846,12 @@ func overlayLine(baseLine, overlayLine string, x int) string {
 }
 
 func (m Model) askHint() string {
+	if m.askKind == askKindGenerate && !m.schemaReady() {
+		if m.schemaError != "" {
+			return "Esc to close · " + m.schemaError
+		}
+		return "Loading schema… press Enter when ready · Esc to cancel"
+	}
 	switch m.askKind {
 	case askKindReview:
 		return "enter to review (empty = general) · alt+enter / ctrl+j for newline · esc to cancel"
@@ -1906,6 +1923,8 @@ func (m Model) renderResults() string {
 		body = errorStyle.Render(m.lastErr.Error())
 	case m.inspecting:
 		body = jsonStyle.Render(m.inspectorVP.View())
+	case m.result == nil && m.schemaError != "":
+		body = errorStyle.Render(m.schemaError)
 	case m.result == nil:
 		body = helpStyle.Render("F5 run SQL · F10 paged · F2 browse schema")
 	case m.mode == viewTable:
@@ -2995,7 +3014,15 @@ func (m *Model) submitAskInput() tea.Cmd {
 	return m.startAskPrompt(prompt)
 }
 
+func (m Model) schemaReady() bool {
+	return m.schemaError == "" && m.snapshot != nil && len(m.snapshot.Columns) > 0
+}
+
 func (m *Model) startAskPrompt(prompt string) tea.Cmd {
+	if !m.schemaReady() {
+		m.askInput.SetValue(prompt)
+		return m.focusAskInput()
+	}
 	if m.aiClient() == nil {
 		m.lastErr = fmt.Errorf("AI client is not configured")
 		return nil
@@ -3164,7 +3191,7 @@ func (m *Model) updateProfilePicker(msg tea.KeyMsg) tea.Cmd {
 		if item, ok := m.profileList.SelectedItem().(profileItem); ok {
 			m.profilePickerOpen = false
 			m.flashMessage = "switching to profile " + item.name + "..."
-			return switchProfileCmd(item.name)
+			return switchProfileCmd(item.name, m.target.region)
 		}
 		return nil
 	case "esc":
@@ -3617,6 +3644,7 @@ func (m *Model) resetSessionState() {
 	m.explainOpen = false
 	m.explainText = ""
 	m.schemaRefreshing = false
+	m.schemaError = ""
 	m.snapshot = nil
 	m.editorTools = editorTools{}
 	m.layout()

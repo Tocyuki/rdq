@@ -37,38 +37,31 @@ type Column struct {
 // Snapshot captures the full set of columns for one (cluster, database) pair
 // at a point in time.
 type Snapshot struct {
-	// Version is the cache format version (see snapshotVersion).
-	Version   int       `json:"version,omitempty"`
-	Cluster   string    `json:"cluster"`
-	Database  string    `json:"database"`
-	FetchedAt time.Time `json:"fetched_at"`
-	Columns   []Column  `json:"columns"`
+	// SecretHash identifies the credentials ARN, never the credential value.
+	SecretHash string    `json:"secret_hash,omitempty"`
+	Version    int       `json:"version,omitempty"`
+	Cluster    string    `json:"cluster"`
+	Database   string    `json:"database"`
+	FetchedAt  time.Time `json:"fetched_at"`
+	Columns    []Column  `json:"columns"`
 }
 
-// fetchQueryFiltered joins information_schema.schemata to drop schemas
-// owned by Aurora-managed system roles (`rdsadmin`) and the PostgreSQL
-// built-in pseudo-owner of catalog schemas (`pg_database_owner`). These
-// two consistently surface `information_schema` and `pg_catalog` as
-// noise in the TUI sidebar and in AI schema prompts — hiding
-// them upstream keeps the display focused on application schemas.
-//
-// `information_schema.schemata.schema_owner` is a PostgreSQL-specific
-// column (the SQL standard defines the table but not the column), so on
-// Aurora MySQL this query fails with "Unknown column" and the caller
-// transparently falls back to fetchQuery.
-const fetchQueryFiltered = `SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE
-FROM information_schema.COLUMNS c
-JOIN information_schema.SCHEMATA s ON s.SCHEMA_NAME = c.TABLE_SCHEMA
-WHERE s.SCHEMA_OWNER NOT IN ('rdsadmin', 'pg_database_owner')
-ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION`
+// Different database users can see different columns on the same cluster.
+func secretHash(secret string) string {
+	hash := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(hash[:])
+}
 
-// fetchQuery is the fallback used when fetchQueryFiltered is rejected
-// (most commonly on Aurora MySQL, which has no schema_owner column).
-// Reserved words are uppercased so MySQL is happy; PostgreSQL is
-// case-insensitive for unquoted identifiers so the same query parses
-// cleanly there too.
+func (s *Snapshot) MatchesSecret(secret string) bool {
+	return s != nil && s.SecretHash == secretHash(secret)
+}
+
+// PostgreSQL's public schema can belong to pg_database_owner. Filter
+// catalogs by name so application tables remain visible regardless of owner.
+// Query columns directly: the schemata view may be more restrictive.
 const fetchQuery = `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE
 FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA NOT IN ('information_schema', 'pg_catalog', 'pg_toast', 'mysql', 'performance_schema', 'sys', 'rdsadmin')
 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`
 
 // FetchTimeout is the overall budget for one Fetch (all pages).
@@ -77,7 +70,7 @@ const FetchTimeout = 2 * time.Minute
 // snapshotVersion is bumped whenever Snapshot gains data that older caches
 // lack. LoadCache treats an older cache as a miss so it is refetched once
 // automatically.
-const snapshotVersion = 2
+const snapshotVersion = 3
 
 // fetchPageSize bounds the rows per ExecuteStatement call. The Data API
 // rejects responses larger than 1 MB, which a single unpaged
@@ -89,30 +82,23 @@ const fetchPageSize = 2000
 // the paging logic without a Data API client.
 type execFunc func(ctx context.Context, sql string) (*rdsdata.ExecuteStatementOutput, error)
 
-// Fetch executes the introspection query against the given cluster and
-// database and returns a Snapshot. Caller is expected to wrap network errors
-// with retry semantics if needed; this function returns them unwrapped so the
-// TUI can decide whether to fall back to an empty schema.
-//
-// The owner-filtered query is attempted first so PostgreSQL users never
-// see `information_schema` / `pg_catalog` noise in the sidebar. On the
-// first error (typically Aurora MySQL, which lacks schema_owner) it
-// retries with the simple query; only if the retry also fails does the
-// error propagate. Results are fetched in pages (see fetchPageSize).
+// Fetch reads the visible application columns in pages.
 func Fetch(ctx context.Context, client *rdsdata.Client, cluster, secret, database string) (*Snapshot, error) {
 	exec := func(ctx context.Context, sql string) (*rdsdata.ExecuteStatementOutput, error) {
 		return executeFetch(ctx, client, cluster, secret, database, sql)
 	}
-	return fetchWith(ctx, exec, cluster, database)
+	snap, err := fetchWith(ctx, exec, cluster, database)
+	if err != nil {
+		return nil, err
+	}
+	snap.SecretHash = secretHash(secret)
+	return snap, nil
 }
 
 func fetchWith(ctx context.Context, exec execFunc, cluster, database string) (*Snapshot, error) {
-	records, err := fetchAllPages(ctx, exec, fetchQueryFiltered)
+	records, err := fetchAllPages(ctx, exec, fetchQuery)
 	if err != nil {
-		records, err = fetchAllPages(ctx, exec, fetchQuery)
-		if err != nil {
-			return nil, fmt.Errorf("fetch information_schema: %w", err)
-		}
+		return nil, fmt.Errorf("fetch information_schema: %w", err)
 	}
 
 	snapshot := &Snapshot{
@@ -155,8 +141,7 @@ func fetchAllPages(ctx context.Context, exec execFunc, base string) ([][]types.F
 	}
 }
 
-// executeFetch is the thin Data API wrapper shared by Fetch's primary
-// and fallback paths. Kept un-exported; production callers use Fetch.
+// executeFetch runs one page of schema introspection.
 func executeFetch(ctx context.Context, client *rdsdata.Client, cluster, secret, database, sql string) (*rdsdata.ExecuteStatementOutput, error) {
 	return client.ExecuteStatement(ctx, &rdsdata.ExecuteStatementInput{
 		ResourceArn:           aws.String(cluster),

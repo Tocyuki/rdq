@@ -73,7 +73,9 @@ func shortenModelID(id string) string {
 	}
 	// Strip the provider prefix and any inference profile region prefix.
 	// "us.anthropic.claude-..." -> "claude-..."
-	if i := strings.LastIndex(s, "."); i >= 0 {
+	// Dots after the first dash belong to the model version (gpt-6.3).
+	prefix, _, _ := strings.Cut(s, "-")
+	if i := strings.LastIndex(prefix, "."); i >= 0 {
 		s = s[i+1:]
 	}
 	return s

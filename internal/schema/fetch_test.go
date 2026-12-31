@@ -86,23 +86,19 @@ func TestFetchExactMultipleOfPageSize(t *testing.T) {
 	}
 }
 
-func TestFetchFallsBackWhenFilteredQueryFails(t *testing.T) {
-	f := &fakeExec{
-		columns:   manyColumns(3),
-		failQuery: func(sql string) bool { return strings.Contains(sql, "SCHEMA_OWNER") },
-	}
-	snap, err := fetchWith(context.Background(), f.exec, "arn:c", "db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(snap.Columns) != 3 {
-		t.Fatalf("fallback query should supply columns, got %d", len(snap.Columns))
+func TestFetchKeepsPublicSchema(t *testing.T) {
+	f := &fakeExec{columns: manyColumns(1), failQuery: func(sql string) bool {
+		return strings.Contains(sql, "SCHEMA_OWNER") || strings.Contains(sql, "'public'")
+	}}
+	snap, err := fetchWith(t.Context(), f.exec, "arn:c", "db")
+	if err != nil || len(snap.Columns) != 1 || !strings.Contains(f.seen[0], "'pg_catalog'") {
+		t.Fatalf("unexpected catalog filtering: %v %v", err, f.seen)
 	}
 }
 
-func TestFetchBothColumnQueriesFail(t *testing.T) {
+func TestFetchDoesNotRetryCredentialFailures(t *testing.T) {
 	f := &fakeExec{failQuery: func(string) bool { return true }}
-	if _, err := fetchWith(context.Background(), f.exec, "arn:c", "db"); err == nil {
-		t.Fatal("expected an error when both column queries fail")
+	if _, err := fetchWith(t.Context(), f.exec, "arn:c", "db"); err == nil || len(f.seen) != 1 {
+		t.Fatalf("err=%v calls=%d", err, len(f.seen))
 	}
 }
