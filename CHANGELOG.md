@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.13](https://github.com/Tocyuki/rdq/compare/v0.0.12...v0.0.13) - 2026-12-31
+
+- fix(tui): recover AWS startup and load schema before SQL generation by @Tocyuki in https://github.com/Tocyuki/rdq/pull/41
+
 ## [v0.0.12](https://github.com/Tocyuki/rdq/compare/v0.0.11...v0.0.12) - 2026-12-29
 
 - feat: add paged queries, TUI editing tools and an agent CLI by @Tocyuki in https://github.com/Tocyuki/rdq/pull/37
